@@ -1,0 +1,72 @@
+# Jellyfin Playback for LazyCat
+
+本仓库内新建的独立播放服务。以 Jellyfin 上游为基础，不复用设备上的旧 jellyfin-playback 项目。
+当前为开发基线，尚未完成整个 PLAN，也未部署到微服。
+
+## 已实现
+
+- 直接引用仓库内 MediaEncoder、StreamBuilder、EncodingHelper；链接必要的配置、路径、文件系统和本地化基础设施，未启动媒体库或完整 Jellyfin API。
+- 懒猫用户身份、同源请求检查、用户范围的文稿/RemoteFS 路径解析。
+- Linux openat2 限定路径、不跟随符号链接、只读句柄固定输入。
+- 原文件 Range/HEAD 输出、TS HLS 重封装、仅音频转码及软件视频转码。
+- 会话归属、并发限制、心跳、空闲回收、进程终止、缓存预算和剩余空间检查。
+- 官方 FilePicker 2.1.3、上游浏览器能力检测、hls.js、轨道选择、限次回退及本浏览器续播。
+- 内封文本字幕转 WebVTT；图形字幕及烧录路径明确拒绝。
+- 独立 LPK/Docker 构建配置骨架。
+
+## 本地构建和运行
+
+需要 .NET 10 SDK、Node.js 和 FFmpeg/ffprobe。正式部署使用 jellyfin-ffmpeg。
+
+```sh
+cd src/Jellyfin.Playback/Frontend
+npm ci
+npm run build
+cd ../../..
+dotnet build src/Jellyfin.Playback -c Release
+dotnet test tests/Jellyfin.Playback.Tests -c Release
+```
+
+本地开发使用仅在 Development 环境启用的用户：
+
+```sh
+ASPNETCORE_ENVIRONMENT=Development dotnet run --project src/Jellyfin.Playback -c Release -- \
+  --urls http://127.0.0.1:8097 \
+  --ffmpeg=/usr/bin/ffmpeg \
+  --Playback:DataPath=/tmp/playback/data \
+  --Playback:CachePath=/tmp/playback/cache \
+  --Playback:HomeRoot=/path/to/test-homes \
+  --Playback:DevelopmentUser=alice
+```
+
+将测试文件放在 `/path/to/test-homes/alice/`。FilePicker 需要懒猫平台环境，本地自动验证直接向 API 提交测试文件描述。
+生产环境身份头只应来自懒猫可信入口；不要向不可信网络发布后端端口。
+
+API 前缀 `/api/playback`：me、capabilities、sessions、sessions/{id}/heartbeat、DELETE sessions/{id}、original、hls 和字幕输出。
+所有媒体输出沿用平台登录身份，不配置公开播放目录。
+
+## 当前验证
+
+- Release 构建通过，零警告；前端依赖锁定并可打包。
+- 文件测试覆盖 Unicode 文件名、路径替换后的句柄固定、目录越界、伪造 owner、符号链接、目录输入、RemoteFS 根及 URL 拒绝。
+- 本地生成 H.264/AAC 与 H.264/AC3 样本，确认直放、重封装、仅音频转码、视频转码四条路径能够生成响应/输出。
+- 原文件 Range 返回 206 与正确 Content-Range；跨用户会话访问返回 404；停止返回 204。
+- 可重复的端到端脚本：`python3 tests/Jellyfin.Playback.Tests/smoke.py --url http://127.0.0.1:8097 --home /测试根目录/alice`，需要生产身份模式的本地测试入口；不要对任意生产接口使用伪造身份头。
+- 已验证内封 SRT 转 WebVTT、FLAC 纯音频转 AAC；浏览器首页可加载且没有脚本异常。完整浏览器播放和平台 FilePicker 尚未验收。
+- 这些结果不等于已经完成浏览器、多用户共享和懒猫安装验收。
+
+## 尚未完成的计划项
+
+- 懒猫真实 FilePicker 字段与挂载映射验收。当前默认仅接受当前用户范围的文件；跨 owner 选择必须先通过平台授权映射到接收者的共享路径，不能直接读取所有者目录。
+- 外接盘通过 AdditionalRoots 按用户显式授权，尚未自动接平台共享 ACL。
+- 自动从转码播放条跳转到未生成位置：当前提供秒数跳转重新建立会话；完整 Jellyfin 动态 HLS 分片请求/任意时间拖动尚未迁移。
+- GPU 权限与硬件编解码、HDR 色调映射、ASS 样式/字体、PGS 烧录、外挂字幕。
+- 持久媒体索引与服务端播放进度、探测结果缓存；当前续播只在同一浏览器按用户保存。
+- 共享撤销后的访问检查已有基础，平台真实共享撤销/挂载变化仍需实机验证。
+- 全浏览器回归、长视频资源测试、镜像 digest/软件包固定、许可证清单、LPK 构建及安装验收。
+
+## 上游追踪
+
+服务端起点 commit：27d2979675cb06fb4a456ffd319f8ad414297892。上游引用采用 ProjectReference 或 Compile Link，未复制后修改核心兼容性规则。
+浏览器代码来源与本宿主偏好适配见 Frontend/UPSTREAM.md；保留了上游 LICENSE。
+发布前需逐组件核对许可和源码分发要求。

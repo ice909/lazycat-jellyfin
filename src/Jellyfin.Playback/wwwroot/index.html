@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>媒体播放</title>
+<link rel="stylesheet" href="/style.css">
+<main>
+  <header><div><span class="eyebrow">LAZYCAT · JELLYFIN</span><h1>媒体播放</h1></div><span id="user"></span></header>
+  <section class="toolbar"><button id="choose" disabled>选择媒体文件</button><button id="stop" class="secondary">停止</button></section>
+  <h2 id="title">从你的网盘开始</h2>
+  <p id="status" role="status">正在连接服务…</p>
+  <video id="player" controls playsinline preload="metadata"></video>
+  <section class="settings">
+    <label>音轨<select id="audio"><option value="">默认音轨</option></select></label>
+    <label>字幕<select id="subtitle"><option value="-1">关闭字幕</option></select></label>
+    <label>码率上限<select id="quality"><option value="120000000">自动 · 120 Mbps</option><option value="20000000">20 Mbps</option><option value="8000000">8 Mbps</option><option value="4000000">4 Mbps</option></select></label>
+    <label>跳转到（秒）<span><input id="seek-time" type="number" min="0" value="0"><button id="seek" class="secondary">跳转</button></span></label>
+  </section>
+  <p class="hint">优先直接播放，需要时由服务端处理。转码中跳到尚未生成的位置，可使用秒数跳转。</p>
+</main>
+<dialog id="picker-dialog"><div id="picker-host"></div></dialog>
+<script type="module" src="/app.js"></script>
+</html>

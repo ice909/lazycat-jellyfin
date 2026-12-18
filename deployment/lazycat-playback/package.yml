@@ -1,0 +1,9 @@
+package: cloud.lazycat.app.jellyfin-engine.dev
+version: 0.1.0
+name: 媒体播放 · 开发版
+description: 基于 Jellyfin 上游探测、播放协商与编码逻辑的独立播放器
+min_os_version: 1.6.0
+permissions:
+  required:
+    - document.read
+    - media.read

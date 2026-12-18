@@ -1,0 +1,6 @@
+manifest: ./lzc-manifest.yml
+pkgout: ./dist
+images:
+  playback:
+    dockerfile: ./Dockerfile
+    context: ../..

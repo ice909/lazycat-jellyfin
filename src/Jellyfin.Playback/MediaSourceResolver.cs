@@ -1,0 +1,84 @@
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+
+namespace Jellyfin.Playback;
+
+/// <summary>Resolves selections into read-only, pinned Linux file handles within a user's roots.</summary>
+public sealed class MediaSourceResolver(PlaybackOptions options)
+{
+    public OpenedMedia Open(string user, FileSelection selection)
+    {
+        if (!LazyCatIdentity.IsValidUser(user))
+        {
+            throw new PlaybackException(401, "invalid_identity");
+        }
+
+        // A picker owner field is routing metadata, not permission to enter another user's tree.
+        if (!string.IsNullOrEmpty(selection.Owner) && !string.Equals(selection.Owner, user, StringComparison.Ordinal))
+        {
+            throw new PlaybackException(403, "shared_source_requires_recipient_path");
+        }
+
+        var roots = new List<string> { Path.Combine(options.HomeRoot, user), Path.Combine(options.RemoteRoot, user) };
+        if (options.AdditionalRoots.TryGetValue(user, out var extra))
+        {
+            roots.AddRange(extra);
+        }
+
+        var supplied = selection.RealPath ?? selection.Filename;
+        if (string.IsNullOrWhiteSpace(supplied) || supplied.IndexOfAny(['\0', '\r', '\n']) >= 0 || supplied.Contains('\\', StringComparison.Ordinal))
+        {
+            throw new PlaybackException(400, "invalid_file_selection");
+        }
+
+        // URL inputs require a separately authenticated source adapter. Never fetch arbitrary URLs.
+        if (supplied.Contains("://", StringComparison.Ordinal))
+        {
+            throw new PlaybackException(422, "unmounted_source_not_supported");
+        }
+
+        string full;
+        if (supplied.StartsWith("/lzcapp/", StringComparison.Ordinal) || roots.Any(r => IsWithin(Path.GetFullPath(r), supplied)))
+        {
+            full = Path.GetFullPath(supplied);
+        }
+        else
+        {
+            // filename is a path relative to this user's home, even when it has a leading slash.
+            full = Path.GetFullPath(Path.Combine(roots[0], supplied.TrimStart('/')));
+        }
+
+        var root = roots.Select(Path.GetFullPath).Where(r => IsWithin(r, full)).OrderByDescending(r => r.Length).FirstOrDefault();
+        if (root is null)
+        {
+            throw new PlaybackException(403, "file_outside_authorized_roots");
+        }
+
+        var handle = LinuxReadOnlyFile.Open(root, Path.GetRelativePath(root, full));
+        try
+        {
+            var stream = new FileStream(handle, FileAccess.Read);
+            if (!stream.CanSeek)
+            {
+                stream.Dispose();
+                throw new PlaybackException(422, "source_not_seekable");
+            }
+
+            var length = stream.Length;
+            var identity = LinuxReadOnlyFile.Identity(handle);
+            var stamp = identity.ModifiedTicks;
+            var key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes($"{user}\n{full}\n{length}\n{stamp}\n{identity.Inode}")));
+            return new OpenedMedia(stream, full, key, length, stamp);
+        }
+        catch
+        {
+            handle.Dispose();
+            throw;
+        }
+    }
+
+    internal static bool IsWithin(string root, string path)
+        => path.StartsWith(root.TrimEnd('/') + '/', StringComparison.Ordinal);
+}

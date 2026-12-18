@@ -2,6 +2,7 @@ import Hls from 'hls.js';
 import buildDeviceProfile from './upstream/browserDeviceProfile.js';
 import { normalizeSelection, isPickerMessage } from './file-selection.js';
 import { mountVideoOsd } from './video-osd.js';
+import { SeekState, canSeekLocally } from './seek-state.js';
 
 const $ = id => document.getElementById(id);
 const player = $('player');
@@ -17,6 +18,7 @@ let offset = 0;
 let lastProgress = 0;
 let pendingSeek;
 let activePicker;
+const seekState = new SeekState();
 const osd = mountVideoOsd({ player, container: $('player-container'), getSession: () => session, getPosition: position, seek: seekTo, settings: $('settings-dialog') });
 
 // The official element checks a field in event.data; enforce actual browser source/origin first.
@@ -57,7 +59,8 @@ function profile() {
   return value;
 }
 
-function position() { return offset + (Number.isFinite(player.currentTime) ? player.currentTime : 0); }
+function actualPosition() { return offset + (Number.isFinite(player.currentTime) ? player.currentTime : 0); }
+function position() { return seekState.position(actualPosition()); }
 function progressKey() { return `playback:${user}:${selection?.realPath || selection?.filename}`; }
 function saveProgress(keepalive = false) {
   if (!session || switching) return Promise.resolve();
@@ -71,8 +74,14 @@ function saveProgress(keepalive = false) {
 async function seekTo(seconds) {
   if (!session || !Number.isFinite(seconds)) return;
   seconds = Math.max(0, Math.min(seconds, Math.max(0, session.durationSeconds - 0.1)));
+  seekState.request(seconds);
+  osd.update(); osd.show();
   if (switching) { pendingSeek = seconds; return; }
-  if (session.mode === 'DirectPlay') { player.currentTime = seconds; return; }
+  const local = seconds - offset;
+  if (session.mode === 'DirectPlay' || canSeekLocally(player.seekable, local)) {
+    player.currentTime = local;
+    return;
+  }
   // Keep retries' negotiated exclusions when restarting a transcoded session.
   await play(seconds, attempts > 0);
 }
@@ -87,6 +96,7 @@ async function stop() {
   const old = session; session = null;
   $('timeline').disabled = true;
   pendingSeek = undefined;
+  seekState.reset();
   await saving;
   if (old) await api(`/sessions/${old.sessionId}`, { method: 'DELETE' }).catch(() => {});
 }
@@ -94,6 +104,8 @@ async function stop() {
 async function play(startSeconds = 0, retry = false) {
   if (!selection || switching) return;
   switching = true;
+  seekState.request(startSeconds);
+  osd.update();
   const old = session;
   const playbackRate = player.playbackRate;
   const ticket = ++generation;
@@ -120,11 +132,11 @@ async function play(startSeconds = 0, retry = false) {
     player.load();
     player.playbackRate = playbackRate;
     session = created;
+    offset = created.mode === 'DirectPlay' ? 0 : startSeconds;
     $('timeline').max = String(created.durationSeconds);
     $('timeline').value = String(startSeconds);
     $('timeline').disabled = false;
     osd.update(); osd.show();
-    offset = created.mode === 'DirectPlay' ? 0 : startSeconds;
     $('title').textContent = created.name;
     message(`${({ DirectPlay: '直接播放', Remux: '重封装', AudioTranscode: '音频转码', VideoTranscode: '视频转码' })[created.mode]}${created.videoEncoder && created.videoEncoder !== 'copy' ? ' · ' + created.videoEncoder : ''} · ${created.reasons}`);
     tracks(created);
@@ -151,7 +163,7 @@ async function play(startSeconds = 0, retry = false) {
     }, 25000);
     if (old) await api(`/sessions/${old.sessionId}`, { method: 'DELETE' }).catch(() => {});
     player.play().catch(() => message('媒体已准备好，点击播放即可。'));
-  } catch (error) { message(`无法播放：${error.message}`); }
+  } catch (error) { seekState.reset(); osd.update(); message(`无法播放：${error.message}`); }
   finally {
     switching = false; $('choose').disabled = false;
     if (pendingSeek !== undefined && session) { const target = pendingSeek; pendingSeek = undefined; void seekTo(target); }
@@ -180,8 +192,14 @@ async function fallback() {
   await play(position(), true);
 }
 player.addEventListener('error', () => void fallback());
+// Ignore old stream timeupdate/emptied events until the replacement actually plays.
+for (const event of ['playing', 'seeked']) player.addEventListener(event, () => {
+  if (!switching && pendingSeek === undefined) seekState.settle(actualPosition());
+  osd.update();
+});
 player.addEventListener('timeupdate', () => {
   if (!session) return;
+  if (!switching && pendingSeek === undefined && player.readyState >= 3 && !player.seeking && !player.paused) seekState.settle(actualPosition());
   osd.update();
   if (Date.now() - lastProgress < 5000) return;
   lastProgress = Date.now();

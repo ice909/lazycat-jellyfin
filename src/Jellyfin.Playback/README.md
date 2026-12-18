@@ -3,6 +3,8 @@
 本仓库内新建的独立播放服务。以 Jellyfin 上游为基础，不复用设备上的旧 jellyfin-playback 项目。
 当前为开发基线，尚未完成整个 PLAN。开发入口为 https://jellyfin-engine-dev.iceee.heiyu.space 。
 
+0.1.7 修复跳转时旧 timeupdate/emptied 将进度条回写旧位置的问题。请求目标在换流期间优先显示，连续相对跳转以待完成目标累加；可定位媒体范围内直接 seek，超出范围才重建。新增 3 项跳转状态测试，并通过延迟会话响应的浏览器回归验证 19:51 连续快进到 20:11、旧事件不回跳。
+
 0.1.6 将字幕、音轨和齿轮按钮分为独立 action sheet：轨道列表标记当前项，齿轮包含画质、倍速、画面比例和播放信息，选择后实际更新播放。菜单支持方向键及关闭后恢复播放器控件；暂未支持双字幕、字幕偏移。浏览器自动验证音轨、字幕、码率请求与倍速生效。
 
 0.1.5 已在目标 Intel 微服启用 QSV。实机合成 HEVC 10-bit + AC3 经播放 API 返回 h264_qsv，输出 H.264/AAC HLS，分片通过 ffprobe 验证。跳转携带 replacesSessionId 释放当前用户旧会话，实测 MaxTranscodes=1 时成功并清理旧缓存。硬件不可用时目前明确失败，尚未实现运行时软件回退；可配置 Playback:HardwareAcceleration=none。

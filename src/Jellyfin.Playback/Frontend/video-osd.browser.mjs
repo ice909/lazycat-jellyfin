@@ -17,6 +17,7 @@ try {
   await page.route('**/api/playback/sessions', async route => {
     const request = route.request().postDataJSON();
     requests.push(request);
+    if (requests.length > 1) await new Promise(resolve => setTimeout(resolve, 500));
     await route.fulfill({ json: { sessionId: `mock-${requests.length}`, name: 'Full movie', durationSeconds: 6975, startSeconds: request.startSeconds, mode: 'VideoTranscode', reasons: 'VideoCodecNotSupported', url: '/mock.m3u8', tracks: [{index:1,type:'Audio',displayTitle:'日语 DTS'},{index:2,type:'Audio',displayTitle:'国语 AAC'},{index:3,type:'Subtitle',displayTitle:'中文 SRT',isTextSubtitleStream:true}], audioIndex:request.audioStreamIndex ?? 1, subtitleIndex:request.subtitleStreamIndex ?? -1 } });
   });
   await page.route('**/api/playback/progress/resolve', route => route.fulfill({ json: { positionSeconds: 1191 } }));
@@ -29,9 +30,19 @@ try {
   assert.equal(await page.locator('.osdDurationText').textContent(), '1:56:15');
   assert.equal(await page.locator('video').getAttribute('controls'), null);
   assert.equal(await page.locator('.osdPositionSlider').count(), 1);
+  await page.click('.btnFastForward');
+  await page.waitForFunction(() => document.querySelector('.osdPositionText').textContent === '20:01');
+  await page.evaluate(() => { const video = document.querySelector('video'); video.dispatchEvent(new Event('timeupdate')); video.dispatchEvent(new Event('emptied')); });
+  assert.equal(await page.locator('.osdPositionText').textContent(), '20:01');
+  await page.click('.btnFastForward');
+  await page.waitForFunction(() => document.querySelector('.osdPositionText').textContent === '20:11');
+  await page.waitForTimeout(1200);
+  assert.equal(requests.at(-1).startSeconds, 1211);
+  assert.equal(await page.locator('.osdPositionText').textContent(), '20:11');
   await page.locator('#timeline').evaluate(element => { element.value = '3600'; element.dispatchEvent(new Event('input')); element.dispatchEvent(new Event('change')); });
   await page.waitForFunction(() => document.querySelector('.osdPositionText').textContent === '1:00:00');
   assert.equal(requests.at(-1).startSeconds, 3600);
+  await page.waitForTimeout(650);
   await page.click('.btnVideoOsdSettings');
   await page.getByRole('menuitemradio', { name: /播放速度/ }).click();
   await page.getByRole('menuitemradio', { name: '1.5×', exact: true }).click();
@@ -40,10 +51,12 @@ try {
   await page.getByRole('menuitemradio', { name: '国语 AAC', exact: true }).click();
   await page.waitForFunction(() => document.querySelector('#audio').value === '2');
   assert.equal(requests.at(-1).audioStreamIndex, 2);
+  await page.waitForTimeout(650);
   await page.click('.btnSubtitles');
   await page.getByRole('menuitemradio', { name: '中文 SRT', exact: true }).click();
   await page.waitForFunction(() => document.querySelector('#subtitle').value === '3');
   assert.equal(requests.at(-1).subtitleStreamIndex, 3);
+  await page.waitForTimeout(650);
   await page.click('.btnVideoOsdSettings');
   await page.getByRole('menuitemradio', { name: /画质/ }).click();
   await page.getByRole('menuitemradio', { name: '8 Mbps', exact: true }).click();

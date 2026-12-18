@@ -3,6 +3,8 @@ import buildDeviceProfile from './upstream/browserDeviceProfile.js';
 import { normalizeSelection, isPickerMessage } from './file-selection.js';
 import { mountVideoOsd } from './video-osd.js';
 import { SeekState, canSeekLocally } from './seek-state.js';
+import { createHlsRecovery } from './hls-recovery.js';
+import { createSubtitleController } from './subtitles.js';
 
 const $ = id => document.getElementById(id);
 const player = $('player');
@@ -18,7 +20,9 @@ let offset = 0;
 let lastProgress = 0;
 let pendingSeek;
 let activePicker;
+let seekTimer;
 const seekState = new SeekState();
+const subtitles = createSubtitleController(player, message);
 const osd = mountVideoOsd({ player, container: $('player-container'), getSession: () => session, getPosition: position, seek: seekTo, settings: $('settings-dialog') });
 
 // The official element checks a field in event.data; enforce actual browser source/origin first.
@@ -82,13 +86,16 @@ async function seekTo(seconds) {
     player.currentTime = local;
     return;
   }
-  // Keep retries' negotiated exclusions when restarting a transcoded session.
-  await play(seconds, attempts > 0, true);
+  // Collapse rapid clicks before doing expensive server-side repositioning.
+  clearTimeout(seekTimer);
+  seekTimer = setTimeout(() => void play(seekState.position(seconds), attempts > 0, true), 180);
 }
 
 async function stop() {
   const saving = saveProgress();
   generation++;
+  clearTimeout(seekTimer);
+  subtitles.clear();
   clearInterval(heartbeat);
   hls?.destroy(); hls = null;
   player.pause();
@@ -108,6 +115,7 @@ async function play(startSeconds = 0, retry = false, seeking = false) {
   osd.update();
   const old = session;
   const playbackRate = player.playbackRate;
+  const remainPaused = !!old && player.paused;
   const ticket = ++generation;
   $('choose').disabled = true;
   message(seeking ? '正在跳转…' : old ? '正在切换播放设置…' : '正在准备媒体…');
@@ -140,20 +148,17 @@ async function play(startSeconds = 0, retry = false, seeking = false) {
     $('title').textContent = created.name;
     message(`${({ DirectPlay: '直接播放', Remux: '重封装', AudioTranscode: '音频转码', VideoTranscode: '视频转码' })[created.mode]}${created.videoEncoder && created.videoEncoder !== 'copy' ? ' · ' + created.videoEncoder : ''} · ${created.reasons}`);
     tracks(created);
-    for (const track of player.querySelectorAll('track')) track.remove();
-    if (created.subtitleIndex >= 0) {
-      const track = document.createElement('track');
-      track.kind = 'subtitles'; track.label = '字幕'; track.default = true;
-      track.src = `/api/playback/sessions/${created.sessionId}/subtitles/${created.subtitleIndex}.vtt`;
-      player.append(track);
-    }
+    subtitles.clear();
     if (created.mode !== 'DirectPlay' && Hls.isSupported()) {
-      hls = new Hls();
+      // EVENT is a finite movie being generated, not a live channel: never start at live edge.
+      hls = new Hls({ startPosition: 0, maxBufferLength: 30, backBufferLength: 60 });
       hls.loadSource(created.url); hls.attachMedia(player);
-      hls.on(Hls.Events.ERROR, (_event, data) => { if (data.fatal && ticket === generation) void fallback(); });
+      const recover = createHlsRecovery(hls, () => void fallback());
+      hls.on(Hls.Events.ERROR, (_event, data) => { if (ticket === generation) recover(data); });
     } else {
       player.src = created.url;
     }
+    void subtitles.select(created, Number($('subtitle').value));
     if (created.mode === 'DirectPlay' && startSeconds > 0) {
       player.addEventListener('loadedmetadata', () => { player.currentTime = startSeconds; }, { once: true });
     }
@@ -162,7 +167,7 @@ async function play(startSeconds = 0, retry = false, seeking = false) {
       if (session) api(`/sessions/${session.sessionId}/heartbeat`, { method: 'POST' }).catch(error => message(error.message));
     }, 25000);
     if (old && old.sessionId !== created.sessionId) await api(`/sessions/${old.sessionId}`, { method: 'DELETE' }).catch(() => {});
-    player.play().catch(() => message('媒体已准备好，点击播放即可。'));
+    if (!remainPaused) player.play().catch(() => message('媒体已准备好，点击播放即可。'));
   } catch (error) { seekState.reset(); osd.update(); message(`无法播放：${error.message}`); }
   finally {
     switching = false; $('choose').disabled = false;

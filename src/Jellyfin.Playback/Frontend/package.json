@@ -4,7 +4,7 @@
   "type": "module",
   "scripts": {
     "build": "node build.mjs",
-    "test": "node --test file-selection.test.js seek-state.test.js"
+    "test": "node --test file-selection.test.js seek-state.test.js hls-recovery.test.js"
   },
   "dependencies": {
     "@lazycatcloud/lzc-file-pickers": "2.1.3",

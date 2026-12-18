@@ -115,7 +115,7 @@ app.MapMethods("/api/playback/sessions/{id}/original", ["GET", "HEAD"], (HttpCon
     types.TryGetContentType(session.Media.OriginalPath, out var mime);
     return Results.Stream(session.OpenOriginal(), mime ?? "application/octet-stream", enableRangeProcessing: true);
 });
-app.MapMethods("/api/playback/sessions/{id}/hls/{streamGeneration:int}/{file}", ["GET", "HEAD"], (HttpContext context, string id, int streamGeneration, string file, PlaybackSessions sessions) =>
+app.MapMethods("/api/playback/sessions/{id}/hls/{streamGeneration:int}/{file}", ["GET", "HEAD"], async (HttpContext context, string id, int streamGeneration, string file, PlaybackSessions sessions) =>
 {
     var session = sessions.Get(LazyCatIdentity.RequireUser(context), id);
     if (session.State is null || streamGeneration != session.StreamGeneration || (file != "index.m3u8" && !System.Text.RegularExpressions.Regex.IsMatch(file, @"^segment[0-9]{1,10}\.ts$", System.Text.RegularExpressions.RegexOptions.CultureInvariant)))
@@ -124,6 +124,14 @@ app.MapMethods("/api/playback/sessions/{id}/hls/{streamGeneration:int}/{file}", 
     }
 
     var path = Path.Combine(session.Directory, file);
+    using var wait = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted, session.Stopped);
+    wait.CancelAfter(TimeSpan.FromSeconds(15));
+    // temp_file makes completed segment publication atomic; wait instead of a premature 404.
+    while (!File.Exists(path) && streamGeneration == session.StreamGeneration)
+    {
+        await Task.Delay(100, wait.Token).ConfigureAwait(false);
+    }
+
     if (!File.Exists(path))
     {
         throw new PlaybackException(404, "segment_not_ready");

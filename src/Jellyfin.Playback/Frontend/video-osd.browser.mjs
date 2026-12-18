@@ -22,6 +22,7 @@ try {
     await route.fulfill({ json: { sessionId: `mock-${requests.length}`, name: 'Full movie', durationSeconds: 6975, startSeconds: request.startSeconds, mode: 'VideoTranscode', reasons: 'VideoCodecNotSupported', url: '/mock.m3u8', tracks: [{index:1,type:'Audio',displayTitle:'日语 DTS'},{index:2,type:'Audio',displayTitle:'国语 AAC'},{index:3,type:'Subtitle',displayTitle:'中文 SRT',isTextSubtitleStream:true}], audioIndex:request.audioStreamIndex ?? 1, subtitleIndex:request.subtitleStreamIndex ?? -1 } });
   });
   await page.route('**/api/playback/progress/resolve', route => route.fulfill({ json: { positionSeconds: 1191 } }));
+  await page.route('**/api/playback/sessions/*/subtitles/*.vtt', route => route.fulfill({ contentType: 'text/vtt', body: 'WEBVTT\n\n00:00:00.000 --> 00:00:10.000\n字幕回归测试\n\n' }));
   await page.route('**/api/playback/sessions/*/seek', async route => {
     const request = route.request().postDataJSON();
     seeks.push(request);
@@ -49,6 +50,7 @@ try {
   assert.equal(await page.locator('.osdPositionText').textContent(), '20:11');
   await page.locator('#timeline').evaluate(element => { element.value = '3600'; element.dispatchEvent(new Event('input')); element.dispatchEvent(new Event('change')); });
   await page.waitForFunction(() => document.querySelector('.osdPositionText').textContent === '1:00:00');
+  await page.waitForTimeout(250);
   assert.equal(seeks.at(-1).positionSeconds, 3600);
   await page.waitForTimeout(650);
   await page.click('.btnVideoOsdSettings');
@@ -65,6 +67,7 @@ try {
   await page.waitForFunction(() => document.querySelector('#subtitle').value === '3');
   assert.equal(requests.at(-1).subtitleStreamIndex, 3);
   await page.waitForTimeout(650);
+  await page.waitForFunction(() => [...document.querySelector('video').textTracks].some(track => track.mode === 'showing' && track.cues?.length === 1));
   await page.click('.btnVideoOsdSettings');
   await page.getByRole('menuitemradio', { name: /画质/ }).click();
   await page.getByRole('menuitemradio', { name: '8 Mbps', exact: true }).click();

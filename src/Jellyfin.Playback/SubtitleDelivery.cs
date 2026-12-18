@@ -20,7 +20,7 @@ public sealed class SubtitleDelivery(EncoderServices services) : IDisposable
         }
 
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, session.Stopped);
-        timeout.CancelAfter(TimeSpan.FromSeconds(30));
+        timeout.CancelAfter(TimeSpan.FromSeconds(90));
         await _slots.WaitAsync(timeout.Token).ConfigureAwait(false);
         try
         {
@@ -32,7 +32,8 @@ public sealed class SubtitleDelivery(EncoderServices services) : IDisposable
                 UseShellExecute = false
             };
             var descriptor = $"/proc/{Environment.ProcessId}/fd/{input.SafeFileHandle.DangerousGetHandle()}";
-            foreach (var argument in new[] { "-nostdin", "-v", "error", "-i", descriptor, "-map", $"0:{index}", "-f", "webvtt", "pipe:1" })
+            var startSeconds = session.State is null ? 0 : session.Request.StartSeconds;
+            foreach (var argument in new[] { "-nostdin", "-v", "error", "-ss", Math.Max(0, startSeconds - 30).ToString(System.Globalization.CultureInfo.InvariantCulture), "-copyts", "-i", descriptor, "-map", $"0:{index}", "-f", "webvtt", "pipe:1" })
             {
                 start.ArgumentList.Add(argument);
             }
@@ -73,7 +74,7 @@ public sealed class SubtitleDelivery(EncoderServices services) : IDisposable
                 }
 
                 // HLS sessions start at zero after a seek; shift cues to that session's timeline.
-                return ShiftWebVtt(result.ToString(), session.State is null ? 0 : session.Request.StartSeconds);
+                return ShiftWebVtt(result.ToString(), startSeconds);
             }
             finally
             {

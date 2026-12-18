@@ -12,7 +12,7 @@ using MediaBrowser.Model.Session;
 
 namespace Jellyfin.Playback;
 
-public sealed class PlaybackSessions(PlaybackOptions options, MediaSourceResolver resolver, EncoderServices services, PlaybackPlanner planner, ILogger<PlaybackSessions> logger) : BackgroundService
+public sealed class PlaybackSessions(PlaybackOptions options, MediaSourceResolver resolver, EncoderServices services, PlaybackPlanner planner, MediaProbeCache probes, ILogger<PlaybackSessions> logger) : BackgroundService
 {
     private readonly Dictionary<string, PlaybackSession> _sessions = new(StringComparer.Ordinal);
     private readonly Lock _gate = new();
@@ -50,7 +50,8 @@ public sealed class PlaybackSessions(PlaybackOptions options, MediaSourceResolve
             {
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                 timeout.CancelAfter(TimeSpan.FromSeconds(options.ProbeTimeoutSeconds));
-                source = await services.Encoder.GetMediaInfo(
+                var cached = probes.Get(media.Fingerprint);
+                source = cached ?? await services.Encoder.GetMediaInfo(
                     new MediaInfoRequest
                     {
                         MediaSource = new MediaSourceInfo { Path = media.InputPath, Protocol = MediaProtocol.File, VideoType = VideoType.VideoFile },
@@ -58,6 +59,12 @@ public sealed class PlaybackSessions(PlaybackOptions options, MediaSourceResolve
                         ExtractChapters = false
                     },
                     timeout.Token).ConfigureAwait(false);
+                if (cached is null)
+                {
+                    source.Path = string.Empty;
+                    source.Id = string.Empty;
+                    probes.Set(media.Fingerprint, source);
+                }
             }
             finally
             {

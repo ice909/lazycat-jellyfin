@@ -2,7 +2,7 @@
   "name": "jellyfin-lazycat-playback-web",
   "private": true,
   "type": "module",
-  "scripts": { "build": "node build.mjs" },
+  "scripts": { "build": "node build.mjs", "test": "node --test file-selection.test.js" },
   "dependencies": {
     "@lazycatcloud/lzc-file-pickers": "2.1.3",
     "hls.js": "1.6.15"

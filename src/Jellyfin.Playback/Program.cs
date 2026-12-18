@@ -10,6 +10,7 @@ builder.Services.AddSingleton<EncoderServices>();
 builder.Services.AddSingleton<PlaybackPlanner>();
 builder.Services.AddSingleton<SubtitleDelivery>();
 builder.Services.AddSingleton<PlaybackProgressStore>();
+builder.Services.AddSingleton<MediaProbeCache>();
 builder.Services.AddSingleton<PlaybackSessions>();
 builder.Services.AddHostedService(provider => provider.GetRequiredService<PlaybackSessions>());
 builder.Services.ConfigureHttpJsonOptions(json => json.SerializerOptions.Converters.Add(new JsonStringEnumConverter()));

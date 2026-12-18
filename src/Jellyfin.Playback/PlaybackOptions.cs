@@ -23,6 +23,10 @@ public sealed class PlaybackOptions
 
     public int ProbeTimeoutSeconds { get; set; } = 30;
 
+    public int ProbeCacheEntries { get; set; } = 128;
+
+    public int ProbeCacheMinutes { get; set; } = 30;
+
     public int StartupTimeoutSeconds { get; set; } = 30;
 
     public long MaxCacheBytes { get; set; } = 10L * 1024 * 1024 * 1024;

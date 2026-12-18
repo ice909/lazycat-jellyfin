@@ -1,5 +1,6 @@
 import Hls from 'hls.js';
 import buildDeviceProfile from './upstream/browserDeviceProfile.js';
+import { normalizeSelection, isPickerMessage } from './file-selection.js';
 
 const $ = id => document.getElementById(id);
 const player = $('player');
@@ -15,6 +16,14 @@ let offset = 0;
 let lastProgress = 0;
 let dragging = false;
 let pendingSeek;
+let activePicker;
+
+// The official element checks a field in event.data; enforce actual browser source/origin first.
+window.addEventListener('message', event => {
+  if (['init', 'close', 'submit'].includes(event.data?.type) && !isPickerMessage(event, activePicker, location.origin)) {
+    event.stopImmediatePropagation();
+  }
+}, true);
 
 function message(text) { $('status').textContent = text; }
 async function api(path, init = {}) {
@@ -194,17 +203,16 @@ $('choose').onclick = async () => {
     return;
   }
   const picker = document.createElement('lzc-file-picker');
+  activePicker = picker;
   Object.assign(picker, { type: 'file', accept: 'video/*,audio/*', multiple: false, choiceFileOnly: true, isModal: false, title: '选择音视频文件' });
   picker.addEventListener('close', () => { $('picker-dialog').close(); $('picker-host').replaceChildren(); });
   picker.addEventListener('submit', async event => {
-    let files = event.detail?.[0];
-    if (typeof files === 'string') { try { files = JSON.parse(files); } catch { message('文件选择结果格式不正确。'); return; } }
-    const file = Array.isArray(files) ? files[0] : files;
-    if (!file || typeof file.filename !== 'string' || file.type === 'directory') { message('请选择音视频文件。'); return; }
+    let file;
+    try { file = normalizeSelection(event.detail); } catch (error) { message(error.message); return; }
     $('picker-dialog').close();
     $('picker-host').replaceChildren();
     await stop();
-    selection = { filename: file.filename, realPath: file.realPath, owner: file.owner, webdavUrl: file.webdavUrl };
+    selection = file;
     $('audio').replaceChildren(new Option('默认音轨', ''));
     $('subtitle').replaceChildren(new Option('关闭字幕', '-1'));
     attempts = 0;

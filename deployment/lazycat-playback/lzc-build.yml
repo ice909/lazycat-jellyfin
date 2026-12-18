@@ -1,4 +1,6 @@
 manifest: ./lzc-manifest.yml
+buildscript: mkdir -p dist
+icon: ./icon.png
 pkgout: ./dist
 images:
   playback:

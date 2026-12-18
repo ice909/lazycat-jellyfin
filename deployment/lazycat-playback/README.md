@@ -8,8 +8,22 @@
 lzc-cli project build
 ```
 
-需要 Docker 构建环境、互联网访问和 lzc-cli 2.x。当前配置为构建骨架，尚未在设备安装验收。
+需要 Docker 构建环境、互联网访问和 lzc-cli 2.x。0.1.2 已在目标微服安装并启动，两个容器健康；真实 FilePicker 选择和端到端浏览器播放尚未验收。
 正式发布前固定基础镜像 digest、FFmpeg 软件包版本，核对许可、补齐图标，并实测系统权限。
+
+当前设备的开发者工具远端构建器缺少 FUSE，构建报错；不修改宿主配置。可在本地使用 Podman：
+
+```sh
+# 在仓库根目录
+podman build -f deployment/lazycat-playback/Dockerfile -t localhost/jellyfin-engine-dev:0.1.1 .
+cd deployment/lazycat-playback
+node pack-local.mjs /path/to/node_modules/@lazycatcloud/lzc-cli localhost/jellyfin-engine-dev:0.1.1
+lzc-cli lpk lint dist/cloud.lazycat.app.jellyfin-engine.dev-v0.1.2.lpk
+```
+
+本地封装保留 Podman 原始 OCI 层，并验证每层哈希、大小及解压后的 diff_id。当前 CLI 2.0.9 的 Docker archive 转换路径在本环境曾截短部分层，因此避免使用该路径。包内图标为开发用播放图形。
+
+实机访问： https://jellyfin-engine-dev.iceee.heiyu.space ，使用微服账号登录。当前不挂载 GPU，硬件加速仍为后续工作。
 
 默认不配置 `public_path`、不发布局域网控制端口、不请求 GPU 权限。
 新服务通过平台入口读取身份头，不能直接把服务端口暴露给不可信调用方。

@@ -17,7 +17,7 @@ try {
   await page.route('**/api/playback/sessions', async route => {
     const request = route.request().postDataJSON();
     requests.push(request);
-    await route.fulfill({ json: { sessionId: `mock-${requests.length}`, name: 'Full movie', durationSeconds: 6975, startSeconds: request.startSeconds, mode: 'VideoTranscode', reasons: 'VideoCodecNotSupported', url: '/mock.m3u8', tracks: [], subtitleIndex: -1 } });
+    await route.fulfill({ json: { sessionId: `mock-${requests.length}`, name: 'Full movie', durationSeconds: 6975, startSeconds: request.startSeconds, mode: 'VideoTranscode', reasons: 'VideoCodecNotSupported', url: '/mock.m3u8', tracks: [{index:1,type:'Audio',displayTitle:'日语 DTS'},{index:2,type:'Audio',displayTitle:'国语 AAC'},{index:3,type:'Subtitle',displayTitle:'中文 SRT',isTextSubtitleStream:true}], audioIndex:request.audioStreamIndex ?? 1, subtitleIndex:request.subtitleStreamIndex ?? -1 } });
   });
   await page.route('**/api/playback/progress/resolve', route => route.fulfill({ json: { positionSeconds: 1191 } }));
   await page.route('**/mock.m3u8', route => route.fulfill({ contentType: 'application/vnd.apple.mpegurl', body: '#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:0\n' }));
@@ -33,7 +33,22 @@ try {
   await page.waitForFunction(() => document.querySelector('.osdPositionText').textContent === '1:00:00');
   assert.equal(requests.at(-1).startSeconds, 3600);
   await page.click('.btnVideoOsdSettings');
-  assert.equal(await page.locator('#settings-dialog').evaluate(element => element.open), true);
+  await page.getByRole('menuitemradio', { name: /播放速度/ }).click();
+  await page.getByRole('menuitemradio', { name: '1.5×', exact: true }).click();
+  assert.equal(await page.locator('video').evaluate(element => element.playbackRate), 1.5);
+  await page.click('.btnAudio');
+  await page.getByRole('menuitemradio', { name: '国语 AAC', exact: true }).click();
+  await page.waitForFunction(() => document.querySelector('#audio').value === '2');
+  assert.equal(requests.at(-1).audioStreamIndex, 2);
+  await page.click('.btnSubtitles');
+  await page.getByRole('menuitemradio', { name: '中文 SRT', exact: true }).click();
+  await page.waitForFunction(() => document.querySelector('#subtitle').value === '3');
+  assert.equal(requests.at(-1).subtitleStreamIndex, 3);
+  await page.click('.btnVideoOsdSettings');
+  await page.getByRole('menuitemradio', { name: /画质/ }).click();
+  await page.getByRole('menuitemradio', { name: '8 Mbps', exact: true }).click();
+  await page.waitForFunction(() => document.querySelector('#quality').value === '8000000');
+  assert.equal(requests.at(-1).maxBitrate, 8000000);
   assert.deepEqual(errors, []);
-  console.log('Single full-movie timeline, offset, seek restart, settings and no native controls: passed');
+  console.log('Timeline, seek, separate audio/subtitle menus, speed and quality selection: passed');
 } finally { await browser.close(); }

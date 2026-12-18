@@ -95,6 +95,7 @@ async function play(startSeconds = 0, retry = false) {
   if (!selection || switching) return;
   switching = true;
   const old = session;
+  const playbackRate = player.playbackRate;
   const ticket = ++generation;
   $('choose').disabled = true;
   message('正在探测媒体并选择播放方式…');
@@ -117,6 +118,7 @@ async function play(startSeconds = 0, retry = false) {
     hls?.destroy(); hls = null;
     player.removeAttribute('src');
     player.load();
+    player.playbackRate = playbackRate;
     session = created;
     $('timeline').max = String(created.durationSeconds);
     $('timeline').value = String(startSeconds);

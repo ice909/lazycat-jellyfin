@@ -13,6 +13,8 @@ let generation = 0;
 let switching = false;
 let offset = 0;
 let lastProgress = 0;
+let dragging = false;
+let pendingSeek;
 
 function message(text) { $('status').textContent = text; }
 async function api(path, init = {}) {
@@ -44,14 +46,39 @@ function profile() {
 
 function position() { return offset + (Number.isFinite(player.currentTime) ? player.currentTime : 0); }
 function progressKey() { return `playback:${user}:${selection?.realPath || selection?.filename}`; }
+function formatTime(value) {
+  const seconds = Math.max(0, Math.floor(value || 0));
+  return `${Math.floor(seconds / 3600).toString().padStart(2, '0')}:${Math.floor(seconds / 60 % 60).toString().padStart(2, '0')}:${(seconds % 60).toString().padStart(2, '0')}`;
+}
+function saveProgress(keepalive = false) {
+  if (!session || switching) return Promise.resolve();
+  const seconds = Math.min(position(), session.durationSeconds);
+  localStorage.setItem(progressKey(), String(seconds));
+  return fetch(`/api/playback/sessions/${session.sessionId}/progress`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ positionSeconds: seconds }), keepalive
+  }).catch(() => {});
+}
+async function seekTo(seconds) {
+  if (!session || !Number.isFinite(seconds)) return;
+  seconds = Math.max(0, Math.min(seconds, Math.max(0, session.durationSeconds - 0.1)));
+  if (switching) { pendingSeek = seconds; return; }
+  if (session.mode === 'DirectPlay') { player.currentTime = seconds; return; }
+  // Keep retries' negotiated exclusions when restarting a transcoded session.
+  await play(seconds, attempts > 0);
+}
 
 async function stop() {
+  const saving = saveProgress();
   generation++;
   clearInterval(heartbeat);
   hls?.destroy(); hls = null;
   player.pause();
   player.removeAttribute('src'); player.load();
   const old = session; session = null;
+  $('timeline').disabled = true;
+  pendingSeek = undefined;
+  await saving;
   if (old) await api(`/sessions/${old.sessionId}`, { method: 'DELETE' }).catch(() => {});
 }
 
@@ -82,6 +109,10 @@ async function play(startSeconds = 0, retry = false) {
     player.removeAttribute('src');
     player.load();
     session = created;
+    $('timeline').max = String(created.durationSeconds);
+    $('timeline').value = String(startSeconds);
+    $('timeline').disabled = false;
+    $('time').textContent = `${formatTime(startSeconds)} / ${formatTime(created.durationSeconds)}`;
     offset = created.mode === 'DirectPlay' ? 0 : startSeconds;
     $('title').textContent = created.name;
     message(`${({ DirectPlay: '直接播放', Remux: '重封装', AudioTranscode: '音频转码', VideoTranscode: '视频转码' })[created.mode]} · ${created.reasons}`);
@@ -110,7 +141,10 @@ async function play(startSeconds = 0, retry = false) {
     if (old) await api(`/sessions/${old.sessionId}`, { method: 'DELETE' }).catch(() => {});
     player.play().catch(() => message('媒体已准备好，点击播放即可。'));
   } catch (error) { message(`无法播放：${error.message}`); }
-  finally { switching = false; $('choose').disabled = false; }
+  finally {
+    switching = false; $('choose').disabled = false;
+    if (pendingSeek !== undefined && session) { const target = pendingSeek; pendingSeek = undefined; void seekTo(target); }
+  }
 }
 
 function tracks(current) {
@@ -136,13 +170,22 @@ async function fallback() {
 }
 player.addEventListener('error', () => void fallback());
 player.addEventListener('timeupdate', () => {
-  if (!session || Date.now() - lastProgress < 5000) return;
+  if (!session) return;
+  if (!dragging) {
+    $('timeline').value = String(position());
+    $('time').textContent = `${formatTime(position())} / ${formatTime(session.durationSeconds)}`;
+  }
+  if (Date.now() - lastProgress < 5000) return;
   lastProgress = Date.now();
-  localStorage.setItem(progressKey(), String(position()));
+  void saveProgress();
 });
+player.addEventListener('pause', () => void saveProgress());
+player.addEventListener('ended', () => void saveProgress());
+$('timeline').oninput = () => { dragging = true; $('time').textContent = `${formatTime(Number($('timeline').value))} / ${formatTime(session?.durationSeconds)}`; };
+$('timeline').onchange = () => { dragging = false; void seekTo(Number($('timeline').value)); };
 $('stop').onclick = () => void stop().then(() => message('已停止播放。'));
 for (const id of ['audio', 'subtitle', 'quality']) $(id).onchange = () => { attempts = 0; void play(position()); };
-$('seek').onclick = () => { const value = Number($('seek-time').value); if (value >= 0 && session) void play(value); };
+$('seek').onclick = () => void seekTo(Number($('seek-time').value));
 $('choose').onclick = async () => {
   try {
     await import('@lazycatcloud/lzc-file-pickers');
@@ -165,13 +208,16 @@ $('choose').onclick = async () => {
     $('audio').replaceChildren(new Option('默认音轨', ''));
     $('subtitle').replaceChildren(new Option('关闭字幕', '-1'));
     attempts = 0;
-    const saved = Number(localStorage.getItem(progressKey()) || 0);
+    let saved = Number(localStorage.getItem(progressKey()) || 0);
+    try { saved = (await api('/progress/resolve', { method: 'POST', body: JSON.stringify(selection) })).positionSeconds; }
+    catch { /* Local progress remains available if the progress service is temporarily unavailable. */ }
     await play(Number.isFinite(saved) ? saved : 0);
   });
   $('picker-host').replaceChildren(picker); $('picker-dialog').showModal();
 };
 window.addEventListener('pagehide', () => {
-  if (session) fetch(`/api/playback/sessions/${session.sessionId}`, { method: 'DELETE', keepalive: true });
+  // Let the heartbeat timeout reclaim the session after progress has been delivered.
+  void saveProgress(true);
 });
 api('/me').then(me => { user = me.user; $('user').textContent = user; return api('/capabilities'); })
   .then(() => { $('choose').disabled = false; message('选择懒猫网盘中的文件开始播放。'); })

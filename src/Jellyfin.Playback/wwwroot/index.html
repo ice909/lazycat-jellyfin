@@ -9,13 +9,14 @@
   <h2 id="title">从你的网盘开始</h2>
   <p id="status" role="status">正在连接服务…</p>
   <video id="player" controls playsinline preload="metadata"></video>
+  <section class="timeline"><label for="timeline">播放进度</label><input id="timeline" type="range" min="0" max="0" step="0.1" value="0" disabled><output id="time">00:00:00 / 00:00:00</output></section>
   <section class="settings">
     <label>音轨<select id="audio"><option value="">默认音轨</option></select></label>
     <label>字幕<select id="subtitle"><option value="-1">关闭字幕</option></select></label>
     <label>码率上限<select id="quality"><option value="120000000">自动 · 120 Mbps</option><option value="20000000">20 Mbps</option><option value="8000000">8 Mbps</option><option value="4000000">4 Mbps</option></select></label>
     <label>跳转到（秒）<span><input id="seek-time" type="number" min="0" value="0"><button id="seek" class="secondary">跳转</button></span></label>
   </section>
-  <p class="hint">优先直接播放，需要时由服务端处理。转码中跳到尚未生成的位置，可使用秒数跳转。</p>
+  <p class="hint">优先直接播放，需要时由服务端处理。使用下方完整进度条跳转，转码播放会从目标位置重新准备。</p>
 </main>
 <dialog id="picker-dialog"><div id="picker-host"></div></dialog>
 <script type="module" src="/app.js"></script>

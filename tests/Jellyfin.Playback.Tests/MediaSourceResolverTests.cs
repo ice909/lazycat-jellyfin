@@ -39,6 +39,17 @@ public sealed class MediaSourceResolverTests : IDisposable
     }
 
     [Fact]
+    public void SharedOwnerIsAcceptedOnlyWithinRecipientShareTree()
+    {
+        var resolver = CreateResolver();
+        var folder = Path.Combine(_directory, "home", "alice", ".shared-center", "bob-video");
+        Directory.CreateDirectory(folder);
+        File.WriteAllText(Path.Combine(folder, "movie.mp4"), "shared");
+        using var media = resolver.Open("alice", new FileSelection("/.shared-center/bob-video/movie.mp4", Owner: "bob"));
+        Assert.Equal(6, media.Length);
+    }
+
+    [Fact]
     public void SymlinkCannotExposeAnotherUser()
     {
         var resolver = CreateResolver();

@@ -15,12 +15,6 @@ public sealed class MediaSourceResolver(PlaybackOptions options)
             throw new PlaybackException(401, "invalid_identity");
         }
 
-        // A picker owner field is routing metadata, not permission to enter another user's tree.
-        if (!string.IsNullOrEmpty(selection.Owner) && !string.Equals(selection.Owner, user, StringComparison.Ordinal))
-        {
-            throw new PlaybackException(403, "shared_source_requires_recipient_path");
-        }
-
         var roots = new List<string> { Path.Combine(options.HomeRoot, user), Path.Combine(options.RemoteRoot, user) };
         if (options.AdditionalRoots.TryGetValue(user, out var extra))
         {
@@ -54,6 +48,15 @@ public sealed class MediaSourceResolver(PlaybackOptions options)
         if (root is null)
         {
             throw new PlaybackException(403, "file_outside_authorized_roots");
+        }
+
+        // A different owner is acceptable only through the recipient's platform share mount.
+        // Never translate owner metadata into a path under the owner's private home.
+        var sharedRoot = Path.Combine(Path.GetFullPath(roots[0]), ".shared-center");
+        if (!string.IsNullOrEmpty(selection.Owner) && !string.Equals(selection.Owner, user, StringComparison.Ordinal)
+            && !IsWithin(sharedRoot, full))
+        {
+            throw new PlaybackException(403, "shared_source_requires_recipient_path");
         }
 
         var handle = LinuxReadOnlyFile.Open(root, Path.GetRelativePath(root, full));

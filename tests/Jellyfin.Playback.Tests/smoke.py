@@ -60,6 +60,10 @@ try:
         assert session['mode'] == expected, session
         expect_status(session['url'], 404, user='bob')
         if expected == 'DirectPlay':
+            with request('/api/playback/sessions/' + session['sessionId'] + '/progress', 'POST', {'positionSeconds': 4}) as response:
+                assert response.status == 204
+            with request('/api/playback/progress/resolve', 'POST', body['file']) as response:
+                assert json.load(response)['positionSeconds'] == 4
             with request(session['url'], headers={'Range': 'bytes=0-99'}) as response:
                 assert response.status == 206
                 assert response.headers['Content-Range'].startswith('bytes 0-99/')
@@ -80,4 +84,4 @@ finally:
     for session in sessions:
         expect_status('/api/playback/sessions/' + session, 204, method='DELETE')
 
-print('Range, HEAD, cross-user access, same-origin checks and stop cleanup passed')
+print('Range, HEAD, progress persistence, cross-user access, same-origin checks and stop cleanup passed')

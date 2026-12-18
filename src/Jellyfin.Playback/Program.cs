@@ -9,6 +9,7 @@ builder.Services.AddSingleton<MediaSourceResolver>();
 builder.Services.AddSingleton<EncoderServices>();
 builder.Services.AddSingleton<PlaybackPlanner>();
 builder.Services.AddSingleton<SubtitleDelivery>();
+builder.Services.AddSingleton<PlaybackProgressStore>();
 builder.Services.AddSingleton<PlaybackSessions>();
 builder.Services.AddHostedService(provider => provider.GetRequiredService<PlaybackSessions>());
 builder.Services.ConfigureHttpJsonOptions(json => json.SerializerOptions.Converters.Add(new JsonStringEnumConverter()));
@@ -82,6 +83,20 @@ app.MapPost("/api/playback/sessions", async (HttpContext context, CreatePlayback
 app.MapPost("/api/playback/sessions/{id}/heartbeat", (HttpContext context, string id, PlaybackSessions sessions) =>
 {
     sessions.Get(LazyCatIdentity.RequireUser(context), id);
+    return Results.NoContent();
+});
+app.MapPost("/api/playback/progress/resolve", (HttpContext context, FileSelection file, MediaSourceResolver resolver, PlaybackProgressStore progress) =>
+{
+    var user = LazyCatIdentity.RequireUser(context);
+    using var media = resolver.Open(user, file);
+    var saved = progress.Read(user, media);
+    return Results.Ok(new { positionSeconds = saved is { Completed: false } ? saved.PositionSeconds : 0, completed = saved?.Completed ?? false });
+});
+app.MapPost("/api/playback/sessions/{id}/progress", (HttpContext context, string id, ProgressUpdate update, PlaybackSessions sessions, PlaybackProgressStore progress) =>
+{
+    var user = LazyCatIdentity.RequireUser(context);
+    var session = sessions.Get(user, id);
+    progress.Save(user, session.Media, update.PositionSeconds, (session.Source.RunTimeTicks ?? 0) / (double)TimeSpan.TicksPerSecond);
     return Results.NoContent();
 });
 app.MapDelete("/api/playback/sessions/{id}", (HttpContext context, string id, PlaybackSessions sessions) =>

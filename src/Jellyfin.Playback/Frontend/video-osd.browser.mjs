@@ -11,6 +11,7 @@ try {
   const page = await browser.newPage({ viewport: { width: 1280, height: 1000 } });
   const errors = [];
   const requests = [];
+  const seeks = [];
   page.on('pageerror', error => errors.push(error.message));
   // FilePicker needs platform gRPC. Substitute only its selection event for this local UI test.
   await page.addInitScript(() => customElements.define('lzc-file-picker', class extends HTMLElement {}));
@@ -21,6 +22,12 @@ try {
     await route.fulfill({ json: { sessionId: `mock-${requests.length}`, name: 'Full movie', durationSeconds: 6975, startSeconds: request.startSeconds, mode: 'VideoTranscode', reasons: 'VideoCodecNotSupported', url: '/mock.m3u8', tracks: [{index:1,type:'Audio',displayTitle:'日语 DTS'},{index:2,type:'Audio',displayTitle:'国语 AAC'},{index:3,type:'Subtitle',displayTitle:'中文 SRT',isTextSubtitleStream:true}], audioIndex:request.audioStreamIndex ?? 1, subtitleIndex:request.subtitleStreamIndex ?? -1 } });
   });
   await page.route('**/api/playback/progress/resolve', route => route.fulfill({ json: { positionSeconds: 1191 } }));
+  await page.route('**/api/playback/sessions/*/seek', async route => {
+    const request = route.request().postDataJSON();
+    seeks.push(request);
+    await new Promise(resolve => setTimeout(resolve, 500));
+    await route.fulfill({ json: { sessionId: 'mock-1', name: 'Full movie', durationSeconds: 6975, startSeconds: request.positionSeconds, mode: 'VideoTranscode', reasons: 'VideoCodecNotSupported', url: '/mock.m3u8', tracks: [{index:1,type:'Audio',displayTitle:'日语 DTS'},{index:2,type:'Audio',displayTitle:'国语 AAC'},{index:3,type:'Subtitle',displayTitle:'中文 SRT',isTextSubtitleStream:true}], audioIndex:1, subtitleIndex:-1 } });
+  });
   await page.route('**/mock.m3u8', route => route.fulfill({ contentType: 'application/vnd.apple.mpegurl', body: '#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:0\n' }));
   await page.goto(process.argv[3] || 'http://127.0.0.1:18098');
   await page.waitForFunction(() => !document.querySelector('#choose').disabled);
@@ -37,11 +44,12 @@ try {
   await page.click('.btnFastForward');
   await page.waitForFunction(() => document.querySelector('.osdPositionText').textContent === '20:11');
   await page.waitForTimeout(1200);
-  assert.equal(requests.at(-1).startSeconds, 1211);
+  assert.equal(seeks.at(-1).positionSeconds, 1211);
+  assert.equal(requests.length, 1);
   assert.equal(await page.locator('.osdPositionText').textContent(), '20:11');
   await page.locator('#timeline').evaluate(element => { element.value = '3600'; element.dispatchEvent(new Event('input')); element.dispatchEvent(new Event('change')); });
   await page.waitForFunction(() => document.querySelector('.osdPositionText').textContent === '1:00:00');
-  assert.equal(requests.at(-1).startSeconds, 3600);
+  assert.equal(seeks.at(-1).positionSeconds, 3600);
   await page.waitForTimeout(650);
   await page.click('.btnVideoOsdSettings');
   await page.getByRole('menuitemradio', { name: /播放速度/ }).click();

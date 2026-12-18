@@ -24,7 +24,7 @@ public sealed class PlaybackSession(string id, string user, CreatePlaybackReques
 
     public string User { get; } = user;
 
-    public CreatePlaybackRequest Request { get; } = request;
+    public CreatePlaybackRequest Request { get; private set; } = request;
 
     public OpenedMedia Media { get; } = media;
 
@@ -34,7 +34,11 @@ public sealed class PlaybackSession(string id, string user, CreatePlaybackReques
 
     public EncodingJobInfo? State { get; } = state;
 
-    public string Directory { get; } = Path.Combine(cachePath, "sessions", id);
+    public string Directory { get; private set; } = Path.Combine(cachePath, "sessions", id, "0");
+
+    public SemaphoreSlim SeekLock { get; } = new(1);
+
+    public int StreamGeneration { get; private set; }
 
     public CancellationToken Stopped
     {
@@ -54,6 +58,48 @@ public sealed class PlaybackSession(string id, string user, CreatePlaybackReques
     public DateTime LastSeen => new(Interlocked.Read(ref _lastSeenTicks), DateTimeKind.Utc);
 
     public bool IsDisposed => Volatile.Read(ref _disposed);
+
+    public void RestartAt(double seconds)
+    {
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            StopProcess();
+            Request = Request with { StartSeconds = seconds };
+            Plan.StartPositionTicks = TimeSpan.FromSeconds(seconds).Ticks;
+            if (State is not null)
+            {
+                State.BaseRequest.StartTimeTicks = Plan.StartPositionTicks;
+            }
+
+            StreamGeneration++;
+            Directory = Path.Combine(cachePath, "sessions", Id, StreamGeneration.ToString(CultureInfo.InvariantCulture));
+        }
+    }
+
+    private void StopProcess()
+    {
+        if (_process is null)
+        {
+            return;
+        }
+
+        try
+        {
+            if (!_process.HasExited)
+            {
+                _process.Kill(entireProcessTree: true);
+            }
+
+            _process.WaitForExit(5000);
+        }
+        catch (InvalidOperationException)
+        {
+        }
+
+        _process.Dispose();
+        _process = null;
+    }
 
     public void Touch() => Interlocked.Exchange(ref _lastSeenTicks, DateTime.UtcNow.Ticks);
 
@@ -89,7 +135,7 @@ public sealed class PlaybackSession(string id, string user, CreatePlaybackReques
         mode = PlaybackPlanner.Describe(Plan, State),
         videoEncoder = VideoEncoder,
         reasons = (State?.TranscodeReasons ?? Plan.TranscodeReasons).ToString(),
-        url = State is null ? $"/api/playback/sessions/{Id}/original" : $"/api/playback/sessions/{Id}/hls/index.m3u8",
+        url = State is null ? $"/api/playback/sessions/{Id}/original" : $"/api/playback/sessions/{Id}/hls/{StreamGeneration}/index.m3u8",
         tracks = Source.MediaStreams.Select(s => new { s.Index, s.Type, s.Codec, s.Language, s.DisplayTitle, s.Channels, s.IsDefault, s.IsTextSubtitleStream }),
         subtitleIndex = Plan.SubtitleStreamIndex,
         audioIndex = Plan.AudioStreamIndex
@@ -106,31 +152,16 @@ public sealed class PlaybackSession(string id, string user, CreatePlaybackReques
 
             _disposed = true;
             _stopped.Cancel();
-            if (_process is not null)
-            {
-                try
-                {
-                    if (!_process.HasExited)
-                    {
-                        _process.Kill(entireProcessTree: true);
-                    }
-
-                    _process.WaitForExit(5000);
-                }
-                catch (InvalidOperationException)
-                {
-                }
-
-                _process.Dispose();
-            }
+            StopProcess();
 
             Media.Dispose();
             _stopped.Dispose();
             try
             {
-                if (System.IO.Directory.Exists(Directory))
+                var root = Path.Combine(cachePath, "sessions", Id);
+                if (System.IO.Directory.Exists(root))
                 {
-                    System.IO.Directory.Delete(Directory, recursive: true);
+                    System.IO.Directory.Delete(root, recursive: true);
                 }
             }
             catch (IOException)

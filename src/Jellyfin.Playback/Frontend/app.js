@@ -83,7 +83,7 @@ async function seekTo(seconds) {
     return;
   }
   // Keep retries' negotiated exclusions when restarting a transcoded session.
-  await play(seconds, attempts > 0);
+  await play(seconds, attempts > 0, true);
 }
 
 async function stop() {
@@ -101,7 +101,7 @@ async function stop() {
   if (old) await api(`/sessions/${old.sessionId}`, { method: 'DELETE' }).catch(() => {});
 }
 
-async function play(startSeconds = 0, retry = false) {
+async function play(startSeconds = 0, retry = false, seeking = false) {
   if (!selection || switching) return;
   switching = true;
   seekState.request(startSeconds);
@@ -110,11 +110,11 @@ async function play(startSeconds = 0, retry = false) {
   const playbackRate = player.playbackRate;
   const ticket = ++generation;
   $('choose').disabled = true;
-  message('正在探测媒体并选择播放方式…');
+  message(seeking ? '正在跳转…' : old ? '正在切换播放设置…' : '正在准备媒体…');
   try {
-    const created = await api('/sessions', {
+    const created = await api(seeking && old ? `/sessions/${old.sessionId}/seek` : '/sessions', {
       method: 'POST',
-      body: JSON.stringify({
+      body: JSON.stringify(seeking && old ? { positionSeconds: startSeconds } : {
         file: selection, deviceProfile: profile(), startSeconds, replacesSessionId: old?.sessionId,
         audioStreamIndex: $('audio').value === '' ? null : Number($('audio').value),
         subtitleStreamIndex: Number($('subtitle').value || -1),
@@ -161,7 +161,7 @@ async function play(startSeconds = 0, retry = false) {
     heartbeat = setInterval(() => {
       if (session) api(`/sessions/${session.sessionId}/heartbeat`, { method: 'POST' }).catch(error => message(error.message));
     }, 25000);
-    if (old) await api(`/sessions/${old.sessionId}`, { method: 'DELETE' }).catch(() => {});
+    if (old && old.sessionId !== created.sessionId) await api(`/sessions/${old.sessionId}`, { method: 'DELETE' }).catch(() => {});
     player.play().catch(() => message('媒体已准备好，点击播放即可。'));
   } catch (error) { seekState.reset(); osd.update(); message(`无法播放：${error.message}`); }
   finally {

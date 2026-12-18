@@ -70,6 +70,15 @@ try:
                 assert len(response.read()) == 100
             expect_status(session['url'], 200, method='HEAD')
         else:
+            old_url = session['url']
+            with request('/api/playback/sessions/' + session['sessionId'] + '/seek', 'POST', {'positionSeconds': 5}) as response:
+                sought = json.load(response)
+            assert sought['sessionId'] == session['sessionId']
+            assert sought['startSeconds'] == 5
+            assert sought['url'] != old_url
+            expect_status(old_url, 404)
+            expect_status('/api/playback/sessions/' + session['sessionId'] + '/seek', 404, method='POST', body={'positionSeconds': 6}, user='bob')
+            session = sought
             with request(session['url']) as response:
                 playlist = response.read().decode()
             assert playlist.startswith('#EXTM3U')

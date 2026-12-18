@@ -87,6 +87,8 @@ app.MapPost("/api/playback/sessions/{id}/heartbeat", (HttpContext context, strin
     sessions.Get(LazyCatIdentity.RequireUser(context), id);
     return Results.NoContent();
 });
+app.MapPost("/api/playback/sessions/{id}/seek", async (HttpContext context, string id, SeekRequest request, PlaybackSessions sessions)
+    => Results.Ok(await sessions.Seek(LazyCatIdentity.RequireUser(context), id, request.PositionSeconds, context.RequestAborted).ConfigureAwait(false)));
 app.MapPost("/api/playback/progress/resolve", (HttpContext context, FileSelection file, MediaSourceResolver resolver, PlaybackProgressStore progress) =>
 {
     var user = LazyCatIdentity.RequireUser(context);
@@ -113,10 +115,10 @@ app.MapMethods("/api/playback/sessions/{id}/original", ["GET", "HEAD"], (HttpCon
     types.TryGetContentType(session.Media.OriginalPath, out var mime);
     return Results.Stream(session.OpenOriginal(), mime ?? "application/octet-stream", enableRangeProcessing: true);
 });
-app.MapMethods("/api/playback/sessions/{id}/hls/{file}", ["GET", "HEAD"], (HttpContext context, string id, string file, PlaybackSessions sessions) =>
+app.MapMethods("/api/playback/sessions/{id}/hls/{streamGeneration:int}/{file}", ["GET", "HEAD"], (HttpContext context, string id, int streamGeneration, string file, PlaybackSessions sessions) =>
 {
     var session = sessions.Get(LazyCatIdentity.RequireUser(context), id);
-    if (session.State is null || (file != "index.m3u8" && !System.Text.RegularExpressions.Regex.IsMatch(file, @"^segment[0-9]{1,10}\.ts$", System.Text.RegularExpressions.RegexOptions.CultureInvariant)))
+    if (session.State is null || streamGeneration != session.StreamGeneration || (file != "index.m3u8" && !System.Text.RegularExpressions.Regex.IsMatch(file, @"^segment[0-9]{1,10}\.ts$", System.Text.RegularExpressions.RegexOptions.CultureInvariant)))
     {
         throw new PlaybackException(404, "segment_not_found");
     }

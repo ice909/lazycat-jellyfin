@@ -211,6 +211,35 @@ public sealed class PlaybackSessions(PlaybackOptions options, MediaSourceResolve
         session.Dispose();
     }
 
+    public async Task<object> Seek(string user, string id, double seconds, CancellationToken cancellationToken)
+    {
+        var session = Get(user, id);
+        var duration = (session.Source.RunTimeTicks ?? 0) / (double)TimeSpan.TicksPerSecond;
+        if (!double.IsFinite(seconds) || seconds < 0 || seconds >= duration)
+        {
+            throw new PlaybackException(400, "seek_outside_media");
+        }
+
+        await session.SeekLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            Get(user, id);
+            session.RestartAt(seconds);
+            if (session.State is not null)
+            {
+                CheckSpace(session);
+                Directory.CreateDirectory(session.Directory);
+                await StartTranscode(session, cancellationToken).ConfigureAwait(false);
+            }
+
+            return session.Response();
+        }
+        finally
+        {
+            session.SeekLock.Release();
+        }
+    }
+
     private async Task StartTranscode(PlaybackSession session, CancellationToken cancellationToken)
     {
         var state = session.State!;
@@ -220,7 +249,7 @@ public sealed class PlaybackSessions(PlaybackOptions options, MediaSourceResolve
         session.VideoEncoder = state.VideoStream is null ? null : codec;
         logger.LogInformation("Starting session {SessionId} using video encoder {VideoEncoder} and hardware mode {HardwareMode}", session.Id, codec, encoding.HardwareAccelerationType);
         var video = state.VideoStream is null ? "-vn" : helper.GetProgressiveVideoArguments(state, encoding, codec, EncoderPreset.veryfast);
-        var keyframes = state.VideoStream is null ? string.Empty : helper.GetHlsVideoKeyFrameArguments(state, codec, 4, true, 0);
+        var keyframes = state.VideoStream is null ? string.Empty : helper.GetHlsVideoKeyFrameArguments(state, codec, 2, true, 0);
         var audio = helper.GetProgressiveVideoAudioArguments(state, encoding);
         var args = string.Join(
             ' ',
@@ -233,7 +262,7 @@ public sealed class PlaybackSessions(PlaybackOptions options, MediaSourceResolve
             keyframes,
             audio,
             helper.GetAudioBitStreamArguments(state, "ts", state.InputContainer),
-            "-max_muxing_queue_size 2048 -f hls -hls_time 4 -hls_segment_type mpegts -hls_playlist_type event -hls_list_size 0 -hls_flags temp_file",
+            "-max_muxing_queue_size 2048 -f hls -hls_time 2 -hls_segment_type mpegts -hls_playlist_type event -hls_list_size 0 -hls_flags temp_file",
             "-hls_segment_filename",
             Path.Combine(session.Directory, "segment%d.ts").EscapeProcessArgument(),
             "-y",
@@ -299,7 +328,7 @@ public sealed class PlaybackSessions(PlaybackOptions options, MediaSourceResolve
             active = _sessions.Values.ToArray();
         }
 
-        var cacheBytes = active.Where(s => Directory.Exists(s.Directory)).Sum(s => Directory.EnumerateFiles(s.Directory).Sum(f => new FileInfo(f).Length));
+        var cacheBytes = active.Select(s => Path.GetDirectoryName(s.Directory)!).Where(Directory.Exists).Sum(root => Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories).Sum(f => new FileInfo(f).Length));
         if (cacheBytes > options.MaxCacheBytes)
         {
             throw new PlaybackException(507, "session_cache_limit");

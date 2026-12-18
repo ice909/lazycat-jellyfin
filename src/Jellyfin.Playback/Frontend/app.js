@@ -1,6 +1,7 @@
 import Hls from 'hls.js';
 import buildDeviceProfile from './upstream/browserDeviceProfile.js';
 import { normalizeSelection, isPickerMessage } from './file-selection.js';
+import { mountVideoOsd } from './video-osd.js';
 
 const $ = id => document.getElementById(id);
 const player = $('player');
@@ -14,9 +15,9 @@ let generation = 0;
 let switching = false;
 let offset = 0;
 let lastProgress = 0;
-let dragging = false;
 let pendingSeek;
 let activePicker;
+const osd = mountVideoOsd({ player, container: $('player-container'), getSession: () => session, getPosition: position, seek: seekTo, settings: $('settings-dialog') });
 
 // The official element checks a field in event.data; enforce actual browser source/origin first.
 window.addEventListener('message', event => {
@@ -58,10 +59,6 @@ function profile() {
 
 function position() { return offset + (Number.isFinite(player.currentTime) ? player.currentTime : 0); }
 function progressKey() { return `playback:${user}:${selection?.realPath || selection?.filename}`; }
-function formatTime(value) {
-  const seconds = Math.max(0, Math.floor(value || 0));
-  return `${Math.floor(seconds / 3600).toString().padStart(2, '0')}:${Math.floor(seconds / 60 % 60).toString().padStart(2, '0')}:${(seconds % 60).toString().padStart(2, '0')}`;
-}
 function saveProgress(keepalive = false) {
   if (!session || switching) return Promise.resolve();
   const seconds = Math.min(position(), session.durationSeconds);
@@ -124,7 +121,7 @@ async function play(startSeconds = 0, retry = false) {
     $('timeline').max = String(created.durationSeconds);
     $('timeline').value = String(startSeconds);
     $('timeline').disabled = false;
-    $('time').textContent = `${formatTime(startSeconds)} / ${formatTime(created.durationSeconds)}`;
+    osd.update(); osd.show();
     offset = created.mode === 'DirectPlay' ? 0 : startSeconds;
     $('title').textContent = created.name;
     message(`${({ DirectPlay: '直接播放', Remux: '重封装', AudioTranscode: '音频转码', VideoTranscode: '视频转码' })[created.mode]} · ${created.reasons}`);
@@ -183,24 +180,19 @@ async function fallback() {
 player.addEventListener('error', () => void fallback());
 player.addEventListener('timeupdate', () => {
   if (!session) return;
-  if (!dragging) {
-    $('timeline').value = String(position());
-    $('time').textContent = `${formatTime(position())} / ${formatTime(session.durationSeconds)}`;
-  }
+  osd.update();
   if (Date.now() - lastProgress < 5000) return;
   lastProgress = Date.now();
   void saveProgress();
 });
 player.addEventListener('pause', () => void saveProgress());
 player.addEventListener('ended', () => void saveProgress());
-$('timeline').oninput = () => { dragging = true; $('time').textContent = `${formatTime(Number($('timeline').value))} / ${formatTime(session?.durationSeconds)}`; };
-$('timeline').onchange = () => { dragging = false; void seekTo(Number($('timeline').value)); };
 $('stop').onclick = () => void stop().then(() => message('已停止播放。'));
 for (const id of ['audio', 'subtitle', 'quality']) $(id).onchange = () => { attempts = 0; void play(position()); };
 $('seek').onclick = () => void seekTo(Number($('seek-time').value));
 $('choose').onclick = async () => {
   try {
-    await import('@lazycatcloud/lzc-file-pickers');
+    if (!customElements.get('lzc-file-picker')) await import('@lazycatcloud/lzc-file-pickers');
   } catch {
     message('无法加载懒猫文件选择器，请刷新重试。');
     return;

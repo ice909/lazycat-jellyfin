@@ -49,7 +49,14 @@ internal static partial class LinuxReadOnlyFile
         if (fd < 0)
         {
             var error = Marshal.GetLastPInvokeError();
-            throw new PlaybackException(error == 2 ? 404 : error is 13 or 18 or 40 ? 403 : 422, "source_open_failed");
+            throw new PlaybackException(error == 2 ? 404 : error is 13 or 18 or 40 ? 403 : 422, error switch
+            {
+                2 => "source_not_found",
+                13 => "source_permission_denied",
+                40 => "source_symlink_not_allowed",
+                18 => "source_outside_root",
+                _ => "source_open_failed"
+            });
         }
 
         var handle = new SafeFileHandle(checked((IntPtr)fd), ownsHandle: true);

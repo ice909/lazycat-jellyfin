@@ -21,7 +21,7 @@ public sealed class MediaSourceResolver(PlaybackOptions options)
             roots.AddRange(extra);
         }
 
-        var supplied = selection.RealPath ?? selection.Filename;
+        var supplied = string.IsNullOrWhiteSpace(selection.RealPath) ? selection.Filename : selection.RealPath;
         if (string.IsNullOrWhiteSpace(supplied) || supplied.IndexOfAny(['\0', '\r', '\n']) >= 0 || supplied.Contains('\\', StringComparison.Ordinal))
         {
             throw new PlaybackException(400, "invalid_file_selection");
@@ -42,6 +42,20 @@ public sealed class MediaSourceResolver(PlaybackOptions options)
         {
             // filename is a path relative to this user's home, even when it has a leading slash.
             full = Path.GetFullPath(Path.Combine(roots[0], supplied.TrimStart('/')));
+        }
+
+        // LazyCat exposes remote mounts via a platform symlink in the user's home.
+        // Translate the known alias lexically; openat2 still refuses arbitrary symlinks.
+        var home = Path.GetFullPath(roots[0]);
+        var remoteAlias = Path.Combine(home, ".remotefs");
+        var mediaAlias = Path.Combine(home, ".media");
+        if (IsWithin(remoteAlias, full))
+        {
+            full = Path.GetFullPath(Path.Combine(roots[1], Path.GetRelativePath(remoteAlias, full)));
+        }
+        else if (IsWithin(mediaAlias, full))
+        {
+            full = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(options.RemoteRoot)!, Path.GetRelativePath(mediaAlias, full)));
         }
 
         var root = roots.Select(Path.GetFullPath).Where(r => IsWithin(r, full)).OrderByDescending(r => r.Length).FirstOrDefault();

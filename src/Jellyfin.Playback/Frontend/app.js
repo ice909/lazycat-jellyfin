@@ -36,7 +36,10 @@ async function api(path, init = {}) {
     throw new Error('登录可能已失效，请刷新页面。');
   }
   const body = response.status === 204 ? null : await response.json();
-  if (!response.ok) throw new Error(body?.code || `请求失败 ${response.status}`);
+  if (!response.ok) {
+    const descriptions = { source_not_found: '文件不存在或挂载已断开，请重新选择文件。', source_permission_denied: '当前用户没有读取该文件的权限。', source_symlink_not_allowed: '文件经过了尚未支持的链接路径，请从网盘原始目录重新选择。', source_outside_root: '文件不在当前用户授权的目录中。', source_root_unavailable: '媒体目录尚未挂载，请检查网盘连接。' };
+    throw new Error(descriptions[body?.code] || body?.code || `请求失败 ${response.status}`);
+  }
   return body;
 }
 

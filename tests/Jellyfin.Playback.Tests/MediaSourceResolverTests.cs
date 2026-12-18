@@ -50,6 +50,27 @@ public sealed class MediaSourceResolverTests : IDisposable
     }
 
     [Fact]
+    public void PlatformRemoteAliasResolvesWithoutFollowingArbitrarySymlinks()
+    {
+        var resolver = CreateResolver();
+        var remote = Path.Combine(_directory, "remote", "alice", "NAS");
+        Directory.CreateDirectory(remote);
+        File.WriteAllText(Path.Combine(remote, "movie.mkv"), "media");
+        Directory.CreateSymbolicLink(Path.Combine(_directory, "home", "alice", ".remotefs"), Path.GetDirectoryName(remote)!);
+        using var media = resolver.Open("alice", new FileSelection("/.remotefs/NAS/movie.mkv"));
+        Assert.Equal(5, media.Length);
+        using var absolute = resolver.Open("alice", new FileSelection("unused", RealPath: Path.Combine(_directory, "home", "alice", ".remotefs", "NAS", "movie.mkv")));
+        Assert.Equal(media.Fingerprint, absolute.Fingerprint);
+    }
+
+    [Fact]
+    public void MediaAliasCannotEnterAnotherUsersRemoteMount()
+    {
+        var resolver = CreateResolver();
+        Assert.Equal(403, Assert.Throws<PlaybackException>(() => resolver.Open("alice", new FileSelection("/.media/RemoteFS/bob/movie.mkv"))).Status);
+    }
+
+    [Fact]
     public void SymlinkCannotExposeAnotherUser()
     {
         var resolver = CreateResolver();

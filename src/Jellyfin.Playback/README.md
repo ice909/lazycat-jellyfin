@@ -1,7 +1,9 @@
 # Jellyfin Playback for LazyCat
 
 本仓库内新建的独立播放服务。以 Jellyfin 上游为基础，不复用设备上的旧 jellyfin-playback 项目。
-当前为开发基线，尚未完成整个 PLAN。独立开发包 0.1.2 已部署到微服，入口为 https://jellyfin-engine-dev.iceee.heiyu.space 。
+当前为开发基线，尚未完成整个 PLAN。独立开发包 0.1.3 已部署到微服，入口为 https://jellyfin-engine-dev.iceee.heiyu.space 。
+
+0.1.3 修复懒猫用户目录下 `.remotefs` / `.media` 平台入口的显式映射：仍限制到当前用户 RemoteFS 或显式授权根，不允许任意符号链接。修复前平台链接被 openat2 拒绝，显示 source_open_failed。实机 `.remotefs` 目录入口已能解析到目标目录；用户原始文件还需页面重选验证。播放器增加 16:9 比例和桌面最小高度，媒体加载前也保持正常画面区域。
 
 ## 已实现
 

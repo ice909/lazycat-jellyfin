@@ -27,6 +27,12 @@ public sealed class PlaybackSessions(PlaybackOptions options, MediaSourceResolve
             throw new PlaybackException(400, "invalid_playback_request");
         }
 
+        if (!string.IsNullOrEmpty(request.ReplacesSessionId))
+        {
+            // Only this user's session may be released; never raise global limits for seeking.
+            Stop(user, request.ReplacesSessionId);
+        }
+
         lock (_gate)
         {
             var pendingUser = _pendingByUser.GetValueOrDefault(user);
@@ -211,6 +217,8 @@ public sealed class PlaybackSessions(PlaybackOptions options, MediaSourceResolve
         var helper = services.Helper;
         var encoding = services.Options;
         var codec = helper.GetVideoEncoder(state, encoding);
+        session.VideoEncoder = state.VideoStream is null ? null : codec;
+        logger.LogInformation("Starting session {SessionId} using video encoder {VideoEncoder} and hardware mode {HardwareMode}", session.Id, codec, encoding.HardwareAccelerationType);
         var video = state.VideoStream is null ? "-vn" : helper.GetProgressiveVideoArguments(state, encoding, codec, EncoderPreset.veryfast);
         var keyframes = state.VideoStream is null ? string.Empty : helper.GetHlsVideoKeyFrameArguments(state, codec, 4, true, 0);
         var audio = helper.GetProgressiveVideoAudioArguments(state, encoding);

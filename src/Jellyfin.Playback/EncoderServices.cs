@@ -29,8 +29,19 @@ public sealed class EncoderServices : IDisposable
         var config = new ServerConfigurationManager(paths, logs, new MyXmlSerializer());
         config.AddParts([new EncodingConfigurationFactory()]);
         Options = (EncodingOptions)config.GetConfiguration("encoding");
-        // First baseline uses the upstream software path. Hardware is an explicit later capability.
-        Options.EnableHardwareEncoding = false;
+        Options.HardwareAccelerationType = options.HardwareAcceleration switch
+        {
+            "qsv" => HardwareAccelerationType.qsv,
+            "vaapi" => HardwareAccelerationType.vaapi,
+            "none" => HardwareAccelerationType.none,
+            _ => throw new InvalidOperationException("Unsupported hardware acceleration mode")
+        };
+        Options.EnableHardwareEncoding = Options.HardwareAccelerationType != HardwareAccelerationType.none;
+        Options.VaapiDevice = options.RenderDevice;
+        Options.QsvDevice = options.RenderDevice;
+        Options.HardwareDecodingCodecs = ["h264", "hevc", "mpeg2video", "vc1", "vp8", "vp9", "av1"];
+        Options.EnableDecodingColorDepth10Hevc = true;
+        Options.EnableDecodingColorDepth10Vp9 = true;
         Options.EncodingThreadCount = 2;
         Options.TranscodingTempPath = options.CachePath;
         var files = new ManagedFileSystem(logs.CreateLogger<ManagedFileSystem>(), paths, []);

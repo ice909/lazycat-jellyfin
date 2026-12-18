@@ -7,4 +7,4 @@ using MediaBrowser.Model.Session;
 
 namespace Jellyfin.Playback;
 
-public sealed record CreatePlaybackRequest(FileSelection File, DeviceProfile DeviceProfile, int? AudioStreamIndex = null, int? SubtitleStreamIndex = -1, int? MaxBitrate = null, bool DisableDirectPlay = false, bool DisableVideoCopy = false, double StartSeconds = 0);
+public sealed record CreatePlaybackRequest(FileSelection File, DeviceProfile DeviceProfile, int? AudioStreamIndex = null, int? SubtitleStreamIndex = -1, int? MaxBitrate = null, bool DisableDirectPlay = false, bool DisableVideoCopy = false, double StartSeconds = 0, string? ReplacesSessionId = null);

@@ -49,6 +49,8 @@ public sealed class PlaybackSession(string id, string user, CreatePlaybackReques
 
     public Task? LogDrain { get; set; }
 
+    public string? VideoEncoder { get; set; }
+
     public DateTime LastSeen => new(Interlocked.Read(ref _lastSeenTicks), DateTimeKind.Utc);
 
     public bool IsDisposed => Volatile.Read(ref _disposed);
@@ -85,6 +87,7 @@ public sealed class PlaybackSession(string id, string user, CreatePlaybackReques
         durationSeconds = (Source.RunTimeTicks ?? 0) / (double)TimeSpan.TicksPerSecond,
         startSeconds = Request.StartSeconds,
         mode = PlaybackPlanner.Describe(Plan, State),
+        videoEncoder = VideoEncoder,
         reasons = (State?.TranscodeReasons ?? Plan.TranscodeReasons).ToString(),
         url = State is null ? $"/api/playback/sessions/{Id}/original" : $"/api/playback/sessions/{Id}/hls/index.m3u8",
         tracks = Source.MediaStreams.Select(s => new { s.Index, s.Type, s.Codec, s.Language, s.DisplayTitle, s.Channels, s.IsDefault, s.IsTextSubtitleStream }),

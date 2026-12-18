@@ -1,4 +1,5 @@
 application:
+  gpu_accel: true
   subdomain: jellyfin-engine-dev
   routes:
     - /=http://playback.cloud.lazycat.app.jellyfin-engine.dev.lzcapp:8097
@@ -12,6 +13,7 @@ services:
       ASPNETCORE_URLS: http://0.0.0.0:8097
       Playback__DataPath: /lzcapp/var/playback
       Playback__CachePath: /lzcapp/cache/playback
+      Playback__HardwareAcceleration: qsv
       ffmpeg: /usr/lib/jellyfin-ffmpeg/ffmpeg
     healthcheck:
       test: [CMD, curl, --fail, --silent, http://127.0.0.1:8097/health]
@@ -22,4 +24,4 @@ services:
 usage: |
   开发验证版本，使用懒猫登录及官方文件选择器。
   默认访问当前用户文稿和 RemoteFS；外接盘需配置按用户授权的 AdditionalRoots。
-  当前验证软件处理路径；复杂字幕、HDR 转码和硬件加速尚未启用。
+  使用 Intel QSV 硬件加速；复杂字幕和 HDR 转码尚未验收。

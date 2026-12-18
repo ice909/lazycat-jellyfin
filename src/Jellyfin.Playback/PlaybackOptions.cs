@@ -19,6 +19,10 @@ public sealed class PlaybackOptions
 
     public int MaxTranscodes { get; set; } = 2;
 
+    public string HardwareAcceleration { get; set; } = "none";
+
+    public string RenderDevice { get; set; } = "/dev/dri/renderD128";
+
     public int IdleSeconds { get; set; } = 120;
 
     public int ProbeTimeoutSeconds { get; set; } = 30;

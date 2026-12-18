@@ -76,7 +76,8 @@ app.MapGet("/api/playback/capabilities", (EncoderServices services) => Results.O
 {
     version = "0.1.0",
     encoderVersion = services.Encoder.EncoderVersion.ToString(),
-    hardwareAcceleration = false,
+    hardwareAcceleration = services.Options.EnableHardwareEncoding,
+    hardwareMode = services.Options.HardwareAccelerationType.ToString(),
     supportedModes = new[] { "DirectPlay", "Remux", "AudioTranscode", "VideoTranscode" }
 }));
 app.MapPost("/api/playback/sessions", async (HttpContext context, CreatePlaybackRequest request, PlaybackSessions sessions)

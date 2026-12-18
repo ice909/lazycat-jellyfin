@@ -102,7 +102,7 @@ async function play(startSeconds = 0, retry = false) {
     const created = await api('/sessions', {
       method: 'POST',
       body: JSON.stringify({
-        file: selection, deviceProfile: profile(), startSeconds,
+        file: selection, deviceProfile: profile(), startSeconds, replacesSessionId: old?.sessionId,
         audioStreamIndex: $('audio').value === '' ? null : Number($('audio').value),
         subtitleStreamIndex: Number($('subtitle').value || -1),
         maxBitrate: Number($('quality').value),
@@ -124,7 +124,7 @@ async function play(startSeconds = 0, retry = false) {
     osd.update(); osd.show();
     offset = created.mode === 'DirectPlay' ? 0 : startSeconds;
     $('title').textContent = created.name;
-    message(`${({ DirectPlay: '直接播放', Remux: '重封装', AudioTranscode: '音频转码', VideoTranscode: '视频转码' })[created.mode]} · ${created.reasons}`);
+    message(`${({ DirectPlay: '直接播放', Remux: '重封装', AudioTranscode: '音频转码', VideoTranscode: '视频转码' })[created.mode]}${created.videoEncoder && created.videoEncoder !== 'copy' ? ' · ' + created.videoEncoder : ''} · ${created.reasons}`);
     tracks(created);
     for (const track of player.querySelectorAll('track')) track.remove();
     if (created.subtitleIndex >= 0) {

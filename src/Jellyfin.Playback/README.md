@@ -3,6 +3,8 @@
 本仓库内新建的独立播放服务。以 Jellyfin 上游为基础，不复用设备上的旧 jellyfin-playback 项目。
 当前为开发基线，尚未完成整个 PLAN。开发入口为 https://jellyfin-engine-dev.iceee.heiyu.space 。
 
+0.1.5 已在目标 Intel 微服启用 QSV。实机合成 HEVC 10-bit + AC3 经播放 API 返回 h264_qsv，输出 H.264/AAC HLS，分片通过 ffprobe 验证。跳转携带 replacesSessionId 释放当前用户旧会话，实测 MaxTranscodes=1 时成功并清理旧缓存。硬件不可用时目前明确失败，尚未实现运行时软件回退；可配置 Playback:HardwareAcceleration=none。
+
 0.1.4 迁移 Jellyfin Web 原始 OSD 模板及样式，使用宿主控制适配器连接独立播放 API。关闭浏览器原生 controls，整片时间轴、音量、快退快进、全屏和设置统一在画面内。不是完整 Jellyfin Web 应用移植，媒体库及账号相关操作保持隐藏。浏览器测试验证 19:51 / 1:56:15、跳到 1:00:00 后重建会话、单一进度条和设置弹窗。
 
 0.1.3 修复懒猫用户目录下 `.remotefs` / `.media` 平台入口的显式映射：仍限制到当前用户 RemoteFS 或显式授权根，不允许任意符号链接。修复前平台链接被 openat2 拒绝，显示 source_open_failed。实机 `.remotefs` 目录入口已能解析到目标目录；用户原始文件还需页面重选验证。播放器增加 16:9 比例和桌面最小高度，媒体加载前也保持正常画面区域。
@@ -68,7 +70,7 @@ API 前缀 `/api/playback`：me、capabilities、sessions、sessions/{id}/heartb
 - 懒猫真实 FilePicker 字段与挂载映射验收。当前默认仅接受当前用户范围的文件；跨 owner 选择必须先通过平台授权映射到接收者的共享路径，不能直接读取所有者目录。
 - 外接盘通过 AdditionalRoots 按用户显式授权，尚未自动接平台共享 ACL。
 - 已使用画面内 Jellyfin OSD 整片进度条，跳到未生成位置会重建转码会话；完整 Jellyfin 动态 HLS 分片请求尚未迁移。系统强制原生全屏或画中画的时间轴仍可能受浏览器媒体 API 限制，需要逐平台验证。
-- GPU 权限与硬件编解码、HDR 色调映射、ASS 样式/字体、PGS 烧录、外挂字幕。
+- Intel QSV 已验证；其他 GPU、运行时软件回退、HDR 色调映射、ASS 样式/字体、PGS 烧录、外挂字幕尚待完成。
 - 持久媒体索引与磁盘探测缓存。内存探测缓存已实现；播放进度已按用户和源指纹以原子文件保存，媒体变化后不继承旧进度，尚未完成记录容量回收。
 - 允许跨 owner 元数据的文件仅通过接收用户 .shared-center 路径访问；平台真实选择结果映射、共享撤销/挂载变化仍需实机验证。
 - 全浏览器回归、长视频资源测试、镜像 digest/软件包固定、许可证清单、LPK 构建及安装验收。

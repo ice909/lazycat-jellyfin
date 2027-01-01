@@ -1,42 +1,73 @@
 using System.Diagnostics;
 using System.Globalization;
-using Jellyfin.Data.Enums;
-using Jellyfin.Extensions;
-using MediaBrowser.Common.Extensions;
 using MediaBrowser.Controller.MediaEncoding;
 using MediaBrowser.Model.Dlna;
 using MediaBrowser.Model.Dto;
 using MediaBrowser.Model.Entities;
-using MediaBrowser.Model.MediaInfo;
-using MediaBrowser.Model.Session;
 
 namespace Jellyfin.Playback;
 
-public sealed class PlaybackSession(string id, string user, CreatePlaybackRequest request, OpenedMedia media, MediaSourceInfo source, StreamInfo plan, EncodingJobInfo? state, string cachePath) : IDisposable
+public sealed class PlaybackSession : IDisposable
 {
     private readonly Lock _gate = new();
     private readonly CancellationTokenSource _stopped = new();
+    private readonly string _cachePath;
     private Process? _process;
     private long _lastSeenTicks = DateTime.UtcNow.Ticks;
     private bool _disposed;
+    private int _transcodeRunId;
+    private int? _activeTranscodeStartSegment;
 
-    public string Id { get; } = id;
+    public PlaybackSession(
+        string id,
+        string user,
+        CreatePlaybackRequest request,
+        OpenedMedia media,
+        MediaSourceInfo source,
+        StreamInfo plan,
+        EncodingJobInfo? state,
+        DynamicHlsPlan? hlsPlan,
+        string playToken,
+        DateTimeOffset playTokenExpiresAt,
+        string cachePath)
+    {
+        Id = id;
+        User = user;
+        Request = request;
+        Media = media;
+        Source = source;
+        Plan = plan;
+        State = state;
+        HlsPlan = hlsPlan;
+        PlayToken = playToken;
+        PlayTokenExpiresAt = playTokenExpiresAt;
+        _cachePath = cachePath;
+        Directory = Path.Combine(cachePath, "sessions", id, "0");
+    }
 
-    public string User { get; } = user;
+    public string Id { get; }
 
-    public CreatePlaybackRequest Request { get; private set; } = request;
+    public string User { get; }
 
-    public OpenedMedia Media { get; } = media;
+    public CreatePlaybackRequest Request { get; private set; }
 
-    public MediaSourceInfo Source { get; } = source;
+    public OpenedMedia Media { get; }
 
-    public StreamInfo Plan { get; } = plan;
+    public MediaSourceInfo Source { get; }
 
-    public EncodingJobInfo? State { get; } = state;
+    public StreamInfo Plan { get; }
 
-    public string Directory { get; private set; } = Path.Combine(cachePath, "sessions", id, "0");
+    public EncodingJobInfo? State { get; }
 
-    public SemaphoreSlim SeekLock { get; } = new(1);
+    public DynamicHlsPlan? HlsPlan { get; }
+
+    public string PlayToken { get; }
+
+    public DateTimeOffset PlayTokenExpiresAt { get; }
+
+    public string Directory { get; private set; }
+
+    public SemaphoreSlim TranscodeLock { get; } = new(1);
 
     public int StreamGeneration { get; private set; }
 
@@ -59,12 +90,61 @@ public sealed class PlaybackSession(string id, string user, CreatePlaybackReques
 
     public bool IsDisposed => Volatile.Read(ref _disposed);
 
-    public void RestartAt(double seconds)
+    public (bool Running, bool Exited, int? ExitCode, int RunId, int? StartSegment) GetTranscodeState()
+    {
+        lock (_gate)
+        {
+            if (_process is null)
+            {
+                return (false, false, null, _transcodeRunId, _activeTranscodeStartSegment);
+            }
+
+            try
+            {
+                if (_process.HasExited)
+                {
+                    return (false, true, _process.ExitCode, _transcodeRunId, _activeTranscodeStartSegment);
+                }
+
+                return (true, false, null, _transcodeRunId, _activeTranscodeStartSegment);
+            }
+            catch (InvalidOperationException)
+            {
+                return (false, true, null, _transcodeRunId, _activeTranscodeStartSegment);
+            }
+        }
+    }
+
+    public int? FindContiguousCompletedFrontier()
+    {
+        var state = GetTranscodeState();
+        if (!state.Running || state.StartSegment is null || HlsPlan is null)
+        {
+            return null;
+        }
+
+        var start = state.StartSegment.Value;
+        var directory = Directory;
+        var frontier = start;
+        for (var i = start; i < HlsPlan.Segments.Count; i++)
+        {
+            if (!File.Exists(Path.Combine(directory, $"segment{i.ToString(CultureInfo.InvariantCulture)}.ts")))
+            {
+                break;
+            }
+
+            frontier = i;
+        }
+
+        return frontier;
+    }
+
+    public void RestartGenerationAt(double seconds)
     {
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            StopProcess();
+            StopProcessLocked();
             Request = Request with { StartSeconds = seconds };
             Plan.StartPositionTicks = TimeSpan.FromSeconds(seconds).Ticks;
             if (State is not null)
@@ -73,11 +153,38 @@ public sealed class PlaybackSession(string id, string user, CreatePlaybackReques
             }
 
             StreamGeneration++;
-            Directory = Path.Combine(cachePath, "sessions", Id, StreamGeneration.ToString(CultureInfo.InvariantCulture));
+            _transcodeRunId++;
+            _activeTranscodeStartSegment = null;
+            Directory = Path.Combine(_cachePath, "sessions", Id, StreamGeneration.ToString(CultureInfo.InvariantCulture));
         }
     }
 
-    private void StopProcess()
+    public int StartProcess(Process process, int startSegmentIndex)
+    {
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            StopProcessLocked();
+            DeleteTempFilesLocked();
+            _process = process;
+            _activeTranscodeStartSegment = startSegmentIndex;
+            _transcodeRunId++;
+            process.Start();
+            return _transcodeRunId;
+        }
+    }
+
+    public void StopActiveTranscode()
+    {
+        lock (_gate)
+        {
+            StopProcessLocked();
+            DeleteTempFilesLocked();
+            _activeTranscodeStartSegment = null;
+        }
+    }
+
+    private void StopProcessLocked()
     {
         if (_process is null)
         {
@@ -101,17 +208,32 @@ public sealed class PlaybackSession(string id, string user, CreatePlaybackReques
         _process = null;
     }
 
-    public void Touch() => Interlocked.Exchange(ref _lastSeenTicks, DateTime.UtcNow.Ticks);
-
-    public void StartProcess(Process process)
+    private void DeleteTempFilesLocked()
     {
-        lock (_gate)
+        try
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
-            _process = process;
-            process.Start();
+            if (!System.IO.Directory.Exists(Directory))
+            {
+                return;
+            }
+
+            foreach (var file in System.IO.Directory.EnumerateFiles(Directory, "*.tmp"))
+            {
+                try
+                {
+                    File.Delete(file);
+                }
+                catch (IOException)
+                {
+                }
+            }
+        }
+        catch (IOException)
+        {
         }
     }
+
+    public void Touch() => Interlocked.Exchange(ref _lastSeenTicks, DateTime.UtcNow.Ticks);
 
     public FileStream OpenOriginal()
     {
@@ -136,6 +258,21 @@ public sealed class PlaybackSession(string id, string user, CreatePlaybackReques
         videoEncoder = VideoEncoder,
         reasons = (State?.TranscodeReasons ?? Plan.TranscodeReasons).ToString(),
         url = State is null ? $"/api/playback/sessions/{Id}/original" : $"/api/playback/sessions/{Id}/hls/{StreamGeneration}/index.m3u8",
+        masterUrl = State is null ? null : $"/api/playback/sessions/{Id}/hls/{StreamGeneration}/master.m3u8",
+        playToken = PlayToken,
+        playTokenExpiresAt = PlayTokenExpiresAt.UtcDateTime.ToString("O", CultureInfo.InvariantCulture),
+        signedUrl = State is null ? $"/play/{PlayToken}/original" : $"/play/{PlayToken}/index.m3u8",
+        signedMasterUrl = State is null ? null : $"/play/{PlayToken}/master.m3u8",
+        signedSubtitles = Source.MediaStreams
+            .Where(s => s.Type == MediaStreamType.Subtitle && s.IsTextSubtitleStream && !s.IsExternal)
+            .Select(s => new
+            {
+                index = s.Index,
+                language = s.Language,
+                displayTitle = s.DisplayTitle,
+                url = $"/play/{PlayToken}/subtitles/{s.Index}.vtt",
+                playlistUrl = $"/play/{PlayToken}/subtitles/{s.Index}.m3u8"
+            }),
         tracks = Source.MediaStreams.Select(s => new { s.Index, s.Type, s.Codec, s.Language, s.DisplayTitle, s.Channels, s.IsDefault, s.IsTextSubtitleStream }),
         subtitleIndex = Plan.SubtitleStreamIndex,
         audioIndex = Plan.AudioStreamIndex
@@ -152,13 +289,13 @@ public sealed class PlaybackSession(string id, string user, CreatePlaybackReques
 
             _disposed = true;
             _stopped.Cancel();
-            StopProcess();
+            StopProcessLocked();
 
             Media.Dispose();
             _stopped.Dispose();
             try
             {
-                var root = Path.Combine(cachePath, "sessions", Id);
+                var root = Path.Combine(_cachePath, "sessions", Id);
                 if (System.IO.Directory.Exists(root))
                 {
                     System.IO.Directory.Delete(root, recursive: true);

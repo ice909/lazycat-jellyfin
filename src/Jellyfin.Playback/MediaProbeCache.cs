@@ -1,5 +1,6 @@
 using System.Text.Json;
 using Jellyfin.Extensions.Json;
+using Jellyfin.MediaEncoding.Keyframes;
 using MediaBrowser.Model.Dto;
 
 namespace Jellyfin.Playback;
@@ -9,6 +10,7 @@ public sealed class MediaProbeCache(PlaybackOptions options)
 {
     private readonly Lock _gate = new();
     private readonly Dictionary<string, (DateTime Expires, byte[] Json)> _entries = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, (DateTime Expires, KeyframeData Data)> _keyframes = new(StringComparer.Ordinal);
 
     public MediaSourceInfo? Get(string fingerprint)
     {
@@ -56,6 +58,48 @@ public sealed class MediaProbeCache(PlaybackOptions options)
             }
 
             _entries[fingerprint] = (DateTime.UtcNow.AddMinutes(options.ProbeCacheMinutes), snapshot);
+        }
+    }
+
+    public KeyframeData? GetKeyframes(string fingerprint)
+    {
+        lock (_gate)
+        {
+            if (!_keyframes.TryGetValue(fingerprint, out var entry))
+            {
+                return null;
+            }
+
+            if (entry.Expires <= DateTime.UtcNow)
+            {
+                _keyframes.Remove(fingerprint);
+                return null;
+            }
+
+            return entry.Data;
+        }
+    }
+
+    public void SetKeyframes(string fingerprint, KeyframeData data)
+    {
+        if (options.ProbeCacheEntries <= 0)
+        {
+            return;
+        }
+
+        lock (_gate)
+        {
+            foreach (var expired in _keyframes.Where(p => p.Value.Expires <= DateTime.UtcNow).Select(p => p.Key).ToArray())
+            {
+                _keyframes.Remove(expired);
+            }
+
+            while (_keyframes.Count >= options.ProbeCacheEntries)
+            {
+                _keyframes.Remove(_keyframes.MinBy(p => p.Value.Expires).Key);
+            }
+
+            _keyframes[fingerprint] = (DateTime.UtcNow.AddMinutes(options.ProbeCacheMinutes), data);
         }
     }
 }

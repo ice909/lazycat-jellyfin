@@ -25,8 +25,8 @@ lzc-cli lpk lint dist/cloud.lazycat.app.jellyfin-engine.dev-v0.1.2.lpk
 
 实机访问： https://jellyfin-engine-dev.iceee.heiyu.space ，使用微服账号登录。0.1.5 已启用 QSV，完整 API 验证 HEVC 10-bit 到 h264_qsv。
 
-不配置 `public_path`、不发布局域网控制端口。0.1.5 请求 device.dri.render 并启用 gpu_accel，使用目标 Intel 设备 QSV。
-新服务通过平台入口读取身份头，不能直接把服务端口暴露给不可信调用方。
+`/api/` 控制接口仍受平台登录网关保护（或通过内网 `Playback__InternalApiToken` + `X-Playback-User` 调用）；`public_path` 仅开放 `/play/`，用于无 Cookie 的原生播放器访问限会话、限用户、限时效的 HMAC 签名流（`/play/{token}/master.m3u8`、`index.m3u8`、`segmentN.ts`、`original`、`subtitles/{i}.m3u8/.vtt`）。0.1.5 请求 device.dri.render 并启用 gpu_accel，使用目标 Intel 设备 QSV。
+新服务通过平台入口读取身份头，不能直接把服务端口暴露给不可信调用方；如需启用服务间调用，请配置强随机 `Playback__InternalApiToken`（可选固定 `Playback__SigningKey`）。
 
 外接盘或额外共享根目录由管理员按用户显式配置，例如服务环境变量：
 

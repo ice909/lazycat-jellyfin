@@ -25,6 +25,22 @@ public sealed class PlaybackOptions
 
     public int IdleSeconds { get; set; } = 120;
 
+    public int ReapIntervalSeconds { get; set; } = 10;
+
+    public int SegmentLengthSeconds { get; set; } = 3;
+
+    public int DynamicSeekThresholdSeconds { get; set; } = 24;
+
+    public int SegmentWaitTimeoutSeconds { get; set; } = 20;
+
+    public int KeyframeExtractTimeoutSeconds { get; set; } = 5;
+
+    public int PlayTokenTtlSeconds { get; set; } = 21600;
+
+    public string? InternalApiToken { get; set; }
+
+    public string? SigningKey { get; set; }
+
     public int ProbeTimeoutSeconds { get; set; } = 30;
 
     public int ProbeCacheEntries { get; set; } = 128;

@@ -19,11 +19,27 @@ public sealed class SubtitleDelivery(EncoderServices services) : IDisposable
             throw new PlaybackException(422, "subtitle_format_not_supported");
         }
 
+        // Dynamic VOD HLS and DirectPlay both expose the full 0..duration timeline.
+        var startSeconds = session.State is null || session.HlsPlan is not null ? 0 : session.Request.StartSeconds;
+        var sessionRoot = Path.GetDirectoryName(session.Directory);
+        var cachePath = startSeconds == 0 && !string.IsNullOrEmpty(sessionRoot)
+            ? Path.Combine(sessionRoot, $"subtitle-{index.ToString(System.Globalization.CultureInfo.InvariantCulture)}.vtt")
+            : null;
+        if (cachePath is not null && File.Exists(cachePath))
+        {
+            return await File.ReadAllTextAsync(cachePath, cancellationToken).ConfigureAwait(false);
+        }
+
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, session.Stopped);
         timeout.CancelAfter(TimeSpan.FromSeconds(90));
         await _slots.WaitAsync(timeout.Token).ConfigureAwait(false);
         try
         {
+            if (cachePath is not null && File.Exists(cachePath))
+            {
+                return await File.ReadAllTextAsync(cachePath, cancellationToken).ConfigureAwait(false);
+            }
+
             using var input = session.OpenOriginal();
             var start = new ProcessStartInfo(services.Encoder.EncoderPath)
             {
@@ -32,8 +48,16 @@ public sealed class SubtitleDelivery(EncoderServices services) : IDisposable
                 UseShellExecute = false
             };
             var descriptor = $"/proc/{Environment.ProcessId}/fd/{input.SafeFileHandle.DangerousGetHandle()}";
-            var startSeconds = session.State is null ? 0 : session.Request.StartSeconds;
-            foreach (var argument in new[] { "-nostdin", "-v", "error", "-ss", Math.Max(0, startSeconds - 30).ToString(System.Globalization.CultureInfo.InvariantCulture), "-copyts", "-i", descriptor, "-map", $"0:{index}", "-f", "webvtt", "pipe:1" })
+            var arguments = new List<string> { "-nostdin", "-v", "error" };
+            if (startSeconds > 0)
+            {
+                arguments.Add("-ss");
+                arguments.Add(Math.Max(0, startSeconds - 30).ToString(System.Globalization.CultureInfo.InvariantCulture));
+                arguments.Add("-copyts");
+            }
+
+            arguments.AddRange(["-i", descriptor, "-map", $"0:{index}", "-f", "webvtt", "pipe:1"]);
+            foreach (var argument in arguments)
             {
                 start.ArgumentList.Add(argument);
             }
@@ -73,8 +97,23 @@ public sealed class SubtitleDelivery(EncoderServices services) : IDisposable
                     throw new PlaybackException(422, "subtitle_conversion_failed");
                 }
 
-                // HLS sessions start at zero after a seek; shift cues to that session's timeline.
-                return ShiftWebVtt(result.ToString(), startSeconds);
+                // Shift cues only when a non-zero session timeline offset is used.
+                var vtt = ShiftWebVtt(result.ToString(), startSeconds);
+                if (cachePath is not null && !session.IsDisposed)
+                {
+                    try
+                    {
+                        Directory.CreateDirectory(sessionRoot!);
+                        var temp = cachePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                        await File.WriteAllTextAsync(temp, vtt, cancellationToken).ConfigureAwait(false);
+                        File.Move(temp, cachePath, overwrite: true);
+                    }
+                    catch (IOException)
+                    {
+                    }
+                }
+
+                return vtt;
             }
             finally
             {

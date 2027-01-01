@@ -81,9 +81,9 @@ async function seekTo(seconds) {
   seekState.request(seconds);
   osd.update(); osd.show();
   if (switching) { pendingSeek = seconds; return; }
-  const local = seconds - offset;
-  if (session.mode === 'DirectPlay' || canSeekLocally(player.seekable, local)) {
-    player.currentTime = local;
+  // Dynamic VOD HLS exposes the full movie timeline; seeking fetches target segments on demand.
+  if (session.mode === 'DirectPlay' || hls || canSeekLocally(player.seekable, seconds - offset)) {
+    player.currentTime = seconds - offset;
     return;
   }
   // Collapse rapid clicks before doing expensive server-side repositioning.
@@ -140,7 +140,7 @@ async function play(startSeconds = 0, retry = false, seeking = false) {
     player.load();
     player.playbackRate = playbackRate;
     session = created;
-    offset = created.mode === 'DirectPlay' ? 0 : startSeconds;
+    offset = 0;
     $('timeline').max = String(created.durationSeconds);
     $('timeline').value = String(startSeconds);
     $('timeline').disabled = false;
@@ -150,8 +150,8 @@ async function play(startSeconds = 0, retry = false, seeking = false) {
     tracks(created);
     subtitles.clear();
     if (created.mode !== 'DirectPlay' && Hls.isSupported()) {
-      // EVENT is a finite movie being generated, not a live channel: never start at live edge.
-      hls = new Hls({ startPosition: 0, maxBufferLength: 30, backBufferLength: 60 });
+      // Dynamic VOD HLS spans 0..durationSeconds; startPosition jumps straight to the resumed timestamp.
+      hls = new Hls({ startPosition: startSeconds, maxBufferLength: 30, backBufferLength: 60 });
       hls.loadSource(created.url); hls.attachMedia(player);
       const recover = createHlsRecovery(hls, () => void fallback());
       hls.on(Hls.Events.ERROR, (_event, data) => { if (ticket === generation) recover(data); });
@@ -159,7 +159,7 @@ async function play(startSeconds = 0, retry = false, seeking = false) {
       player.src = created.url;
     }
     void subtitles.select(created, Number($('subtitle').value));
-    if (created.mode === 'DirectPlay' && startSeconds > 0) {
+    if ((created.mode === 'DirectPlay' || !Hls.isSupported()) && startSeconds > 0) {
       player.addEventListener('loadedmetadata', () => { player.currentTime = startSeconds; }, { once: true });
     }
     clearInterval(heartbeat);

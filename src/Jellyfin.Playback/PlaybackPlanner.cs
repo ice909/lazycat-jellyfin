@@ -12,7 +12,7 @@ public sealed class PlaybackPlanner(EncoderServices services, ILogger<PlaybackPl
     public StreamInfo Plan(MediaSourceInfo source, CreatePlaybackRequest request)
     {
         if (!double.IsFinite(request.StartSeconds) || request.StartSeconds < 0 || request.StartSeconds > TimeSpan.MaxValue.TotalSeconds / 2
-            || request.MaxBitrate is <= 0 || request.DeviceProfile is null)
+            || request.MaxBitrate is <= 0 || request.MaxWidth is <= 0 || request.MaxHeight is <= 0)
         {
             throw new PlaybackException(400, "invalid_playback_options");
         }
@@ -25,9 +25,10 @@ public sealed class PlaybackPlanner(EncoderServices services, ILogger<PlaybackPl
             }
         }
 
+        var profile = request.DeviceProfile ?? CreateDefaultNativeHlsProfile(request);
         var options = new MediaOptions
         {
-            Profile = request.DeviceProfile,
+            Profile = profile,
             MediaSources = [source],
             MediaSourceId = source.Id,
             ItemId = Guid.Parse(source.Id),
@@ -50,6 +51,45 @@ public sealed class PlaybackPlanner(EncoderServices services, ILogger<PlaybackPl
         return plan;
     }
 
+    public static DeviceProfile CreateDefaultNativeHlsProfile(CreatePlaybackRequest request)
+    {
+        var maxBitrate = Math.Min(request.MaxBitrate ?? 120_000_000, 120_000_000);
+        var codecConditions = new List<ProfileCondition>();
+        if (request.MaxWidth is > 0)
+        {
+            codecConditions.Add(new ProfileCondition(ProfileConditionType.LessThanEqual, ProfileConditionValue.Width, request.MaxWidth.Value.ToString(System.Globalization.CultureInfo.InvariantCulture), false));
+        }
+
+        if (request.MaxHeight is > 0)
+        {
+            codecConditions.Add(new ProfileCondition(ProfileConditionType.LessThanEqual, ProfileConditionValue.Height, request.MaxHeight.Value.ToString(System.Globalization.CultureInfo.InvariantCulture), false));
+        }
+
+        return new DeviceProfile
+        {
+            Name = "Native HLS Player",
+            MaxStreamingBitrate = maxBitrate,
+            MaxStaticBitrate = maxBitrate,
+            DirectPlayProfiles =
+            [
+                new DirectPlayProfile { Type = DlnaProfileType.Video, Container = "mp4,mkv,webm,mov,ts", VideoCodec = "h264,hevc,av1,vp9", AudioCodec = "aac,ac3,eac3,opus,flac,mp3,dts" },
+                new DirectPlayProfile { Type = DlnaProfileType.Audio, Container = "mp3,aac,flac,ogg,opus,m4a,wav" }
+            ],
+            TranscodingProfiles =
+            [
+                new TranscodingProfile { Type = DlnaProfileType.Video, Context = EncodingContext.Streaming, Protocol = MediaStreamProtocol.hls, Container = "ts", VideoCodec = "h264", AudioCodec = "aac", MaxAudioChannels = "6" },
+                new TranscodingProfile { Type = DlnaProfileType.Audio, Context = EncodingContext.Streaming, Protocol = MediaStreamProtocol.hls, Container = "ts", AudioCodec = "aac", MaxAudioChannels = "2" }
+            ],
+            CodecProfiles = codecConditions.Count > 0
+                ? [new CodecProfile { Type = CodecType.Video, Conditions = codecConditions.ToArray() }]
+                : [],
+            SubtitleProfiles =
+            [
+                new SubtitleProfile { Format = "vtt", Method = SubtitleDeliveryMethod.External }
+            ]
+        };
+    }
+
     public EncodingJobInfo BuildEncodingState(MediaSourceInfo source, StreamInfo plan, CreatePlaybackRequest request)
     {
         var audio = plan.AudioCodecs.Count > 0 ? plan.AudioCodecs[0] : "aac";
@@ -66,8 +106,8 @@ public sealed class PlaybackPlanner(EncoderServices services, ILogger<PlaybackPl
             VideoBitRate = plan.VideoBitrate ?? 8_000_000,
             AudioBitRate = plan.AudioBitrate ?? 192_000,
             MaxAudioChannels = plan.TargetAudioChannels ?? 2,
-            MaxWidth = plan.MaxWidth,
-            MaxHeight = plan.MaxHeight,
+            MaxWidth = request.MaxWidth ?? plan.MaxWidth,
+            MaxHeight = request.MaxHeight ?? plan.MaxHeight,
             Profile = plan.TargetVideoProfile,
             Level = plan.TargetVideoLevel?.ToString(System.Globalization.CultureInfo.InvariantCulture),
             MaxFramerate = plan.TargetFramerate,

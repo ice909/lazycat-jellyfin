@@ -17,6 +17,9 @@ public sealed class PlaybackSession : IDisposable
     private bool _disposed;
     private int _transcodeRunId;
     private int? _activeTranscodeStartSegment;
+    private int _lastRequestedSegment;
+    private bool _isThrottled;
+    private bool _forceSoftwareEncoding;
 
     public PlaybackSession(
         string id,
@@ -29,7 +32,8 @@ public sealed class PlaybackSession : IDisposable
         DynamicHlsPlan? hlsPlan,
         string playToken,
         DateTimeOffset playTokenExpiresAt,
-        string cachePath)
+        string cachePath,
+        string? lazyKey = null)
     {
         Id = id;
         User = user;
@@ -41,6 +45,7 @@ public sealed class PlaybackSession : IDisposable
         HlsPlan = hlsPlan;
         PlayToken = playToken;
         PlayTokenExpiresAt = playTokenExpiresAt;
+        LazyKey = lazyKey;
         _cachePath = cachePath;
         Directory = Path.Combine(cachePath, "sessions", id, "0");
     }
@@ -48,6 +53,8 @@ public sealed class PlaybackSession : IDisposable
     public string Id { get; }
 
     public string User { get; }
+
+    public string? LazyKey { get; }
 
     public CreatePlaybackRequest Request { get; private set; }
 
@@ -71,6 +78,25 @@ public sealed class PlaybackSession : IDisposable
 
     public int StreamGeneration { get; private set; }
 
+    public int LastRequestedSegment => Volatile.Read(ref _lastRequestedSegment);
+
+    public bool IsThrottled
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _isThrottled;
+            }
+        }
+    }
+
+    public bool ForceSoftwareEncoding
+    {
+        get => Volatile.Read(ref _forceSoftwareEncoding);
+        set => Volatile.Write(ref _forceSoftwareEncoding, value);
+    }
+
     public CancellationToken Stopped
     {
         get
@@ -90,6 +116,14 @@ public sealed class PlaybackSession : IDisposable
 
     public bool IsDisposed => Volatile.Read(ref _disposed);
 
+    public void NoteSegmentRequested(int segmentIndex)
+    {
+        if (segmentIndex >= 0)
+        {
+            Volatile.Write(ref _lastRequestedSegment, segmentIndex);
+        }
+    }
+
     public (bool Running, bool Exited, int? ExitCode, int RunId, int? StartSegment) GetTranscodeState()
     {
         lock (_gate)
@@ -103,6 +137,7 @@ public sealed class PlaybackSession : IDisposable
             {
                 if (_process.HasExited)
                 {
+                    _isThrottled = false;
                     return (false, true, _process.ExitCode, _transcodeRunId, _activeTranscodeStartSegment);
                 }
 
@@ -110,6 +145,7 @@ public sealed class PlaybackSession : IDisposable
             }
             catch (InvalidOperationException)
             {
+                _isThrottled = false;
                 return (false, true, null, _transcodeRunId, _activeTranscodeStartSegment);
             }
         }
@@ -139,6 +175,44 @@ public sealed class PlaybackSession : IDisposable
         return frontier;
     }
 
+    public bool PauseTranscode()
+    {
+        lock (_gate)
+        {
+            if (_disposed || _process is null || _isThrottled)
+            {
+                return false;
+            }
+
+            try
+            {
+                if (_process.HasExited)
+                {
+                    return false;
+                }
+
+                if (LinuxProcessControl.TryStop(_process.Id))
+                {
+                    _isThrottled = true;
+                    return true;
+                }
+            }
+            catch (InvalidOperationException)
+            {
+            }
+
+            return false;
+        }
+    }
+
+    public bool ResumeTranscode()
+    {
+        lock (_gate)
+        {
+            return ResumeTranscodeLocked();
+        }
+    }
+
     public void RestartGenerationAt(double seconds)
     {
         lock (_gate)
@@ -155,6 +229,7 @@ public sealed class PlaybackSession : IDisposable
             StreamGeneration++;
             _transcodeRunId++;
             _activeTranscodeStartSegment = null;
+            _isThrottled = false;
             Directory = Path.Combine(_cachePath, "sessions", Id, StreamGeneration.ToString(CultureInfo.InvariantCulture));
         }
     }
@@ -168,6 +243,7 @@ public sealed class PlaybackSession : IDisposable
             DeleteTempFilesLocked();
             _process = process;
             _activeTranscodeStartSegment = startSegmentIndex;
+            _isThrottled = false;
             _transcodeRunId++;
             process.Start();
             return _transcodeRunId;
@@ -184,6 +260,28 @@ public sealed class PlaybackSession : IDisposable
         }
     }
 
+    private bool ResumeTranscodeLocked()
+    {
+        if (_process is null || !_isThrottled)
+        {
+            return false;
+        }
+
+        try
+        {
+            if (!_process.HasExited)
+            {
+                LinuxProcessControl.TryContinue(_process.Id);
+            }
+        }
+        catch (InvalidOperationException)
+        {
+        }
+
+        _isThrottled = false;
+        return true;
+    }
+
     private void StopProcessLocked()
     {
         if (_process is null)
@@ -191,6 +289,7 @@ public sealed class PlaybackSession : IDisposable
             return;
         }
 
+        ResumeTranscodeLocked();
         try
         {
             if (!_process.HasExited)
@@ -206,6 +305,7 @@ public sealed class PlaybackSession : IDisposable
 
         _process.Dispose();
         _process = null;
+        _isThrottled = false;
     }
 
     private void DeleteTempFilesLocked()
@@ -256,6 +356,8 @@ public sealed class PlaybackSession : IDisposable
         startSeconds = Request.StartSeconds,
         mode = PlaybackPlanner.Describe(Plan, State),
         videoEncoder = VideoEncoder,
+        hardwareFallback = ForceSoftwareEncoding,
+        throttled = IsThrottled,
         reasons = (State?.TranscodeReasons ?? Plan.TranscodeReasons).ToString(),
         url = State is null ? $"/api/playback/sessions/{Id}/original" : $"/api/playback/sessions/{Id}/hls/{StreamGeneration}/index.m3u8",
         masterUrl = State is null ? null : $"/api/playback/sessions/{Id}/hls/{StreamGeneration}/master.m3u8",

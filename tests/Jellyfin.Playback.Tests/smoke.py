@@ -5,6 +5,7 @@ import pathlib
 import subprocess
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 parser = argparse.ArgumentParser()
@@ -190,7 +191,7 @@ try:
         }
         with request('/api/playback/me', user=None, headers=internal_headers) as response:
             me = json.load(response)
-        assert me == {'user': 'alice', 'authMode': 'internal'}, me
+        assert me['user'] == 'alice' and me['authMode'] == 'internal', me
         with request('/api/playback/sessions', 'POST', {
             'file': {'filename': 'ac3.mkv'},
             'disableDirectPlay': True,
@@ -213,6 +214,48 @@ try:
         duration = float(probed['format']['duration'])
         assert 34.0 <= duration <= 38.0, duration
         print(f'Internal token auth + native default profile + ffprobe HLS master ({duration:.1f}s) passed')
+
+        # Resolve endpoint decides mode without starting transcode.
+        with request('/api/playback/resolve', 'POST', {'file': {'filename': 'sample.mp4'}}, user=None, headers=internal_headers) as response:
+            resolved = json.load(response)
+        assert resolved['canDirectPlay'] is True and resolved['mode'] == 'DirectPlay', resolved
+
+        # Batch lazy sign for a multi-episode playlist (does not consume session slots).
+        with request('/api/playback/sign', 'POST', {
+            'items': [
+                {'file': {'filename': 'sample.mp4'}},
+                {'file': {'filename': 'ac3.mkv'}, 'disableDirectPlay': True, 'disableVideoCopy': True, 'maxBitrate': 2000000, 'maxHeight': 180},
+                {'file': {'filename': 'sample.mp4'}, 'disableDirectPlay': True, 'disableVideoCopy': True, 'maxBitrate': 1500000, 'maxHeight': 180},
+            ]
+        }, user=None, headers=internal_headers) as response:
+            signed_batch = json.load(response)
+        assert len(signed_batch['items']) == 3, signed_batch
+
+        # Lazy DirectPlay via /play/stream/{lazyToken}/media returns 206 Range directly without redirect.
+        ep0 = signed_batch['items'][0]
+        with request(ep0['autoUrl'], user=None, headers={'Range': 'bytes=0-63'}) as response:
+            assert response.status == 206
+            assert len(response.read()) == 64
+
+        # Lazy HLS master via /play/stream/{lazyToken}/master.m3u8 (zero redirect) + ffprobe playback check.
+        ep1 = signed_batch['items'][1]
+        ep1_master_url = args.url + ep1['masterUrl']
+        ep1_probe = json.loads(subprocess.check_output([
+            'ffprobe', '-v', 'error', '-show_entries', 'format=duration:stream=codec_type',
+            '-of', 'json', ep1_master_url
+        ], timeout=60).decode())
+        assert 34.0 <= float(ep1_probe['format']['duration']) <= 38.0, ep1_probe
+
+        # Switching to ep2 automatically replaces ep1's lazy transcode session without hitting transcode limits!
+        ep2 = signed_batch['items'][2]
+        with request(ep2['hlsUrl'], user=None) as response:
+            ep2_playlist = response.read().decode()
+        assert '#EXT-X-PLAYLIST-TYPE:VOD' in ep2_playlist and '../../' in ep2_playlist, ep2_playlist
+        ep2_first_seg = next(line for line in ep2_playlist.splitlines() if line and not line.startswith('#'))
+        resolved_seg_url = urllib.parse.urljoin(args.url + ep2['hlsUrl'], ep2_first_seg)
+        with urllib.request.urlopen(resolved_seg_url, timeout=60) as response:
+            assert len(response.read()) > 0
+        print('Batch lazy /api/playback/sign + /play/stream DirectPlay & HLS episode switch passed')
 
         if args.test_idle_reap:
             print(f'Waiting {args.idle_wait_seconds}s to verify automatic idle session reclamation without heartbeat...')

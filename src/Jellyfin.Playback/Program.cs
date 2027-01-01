@@ -6,6 +6,25 @@ using Microsoft.AspNetCore.StaticFiles;
 
 var builder = WebApplication.CreateBuilder(args);
 var options = builder.Configuration.GetSection("Playback").Get<PlaybackOptions>() ?? new PlaybackOptions();
+if (string.IsNullOrWhiteSpace(options.InternalApiToken) && options.AutoGenerateInternalApiToken)
+{
+    Directory.CreateDirectory(options.DataPath);
+    var tokenFile = Path.Combine(options.DataPath, "internal-api.token");
+    if (File.Exists(tokenFile))
+    {
+        options.InternalApiToken = File.ReadAllText(tokenFile).Trim();
+    }
+    else
+    {
+        options.InternalApiToken = Convert.ToHexStringLower(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
+        File.WriteAllText(tokenFile, options.InternalApiToken + "\n");
+        if (OperatingSystem.IsLinux())
+        {
+            File.SetUnixFileMode(tokenFile, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        }
+    }
+}
+
 builder.Services.AddSingleton(options);
 builder.Services.AddSingleton<MediaSourceResolver>();
 builder.Services.AddSingleton<EncoderServices>();
@@ -114,19 +133,78 @@ app.MapGet("/health", () => Results.Ok(new { status = "alive" }));
 app.MapGet("/api/playback/me", (HttpContext context) => Results.Ok(new
 {
     user = LazyCatIdentity.RequireUser(context),
+    role = context.Request.Headers["X-HC-User-Role"].ToString(),
     authMode = context.Items["PlaybackAuthMode"] as string ?? "gateway"
 }));
+app.MapGet("/api/playback/admin/internal-token", (HttpContext context) =>
+{
+    if (!string.Equals(context.Items["PlaybackAuthMode"] as string ?? "gateway", "gateway", StringComparison.Ordinal))
+    {
+        throw new PlaybackException(403, "gateway_admin_required");
+    }
+
+    var role = context.Request.Headers["X-HC-User-Role"].ToString();
+    var isAdmin = string.Equals(role, "ADMIN", StringComparison.OrdinalIgnoreCase) || app.Environment.IsDevelopment();
+    if (!isAdmin)
+    {
+        throw new PlaybackException(403, "admin_required");
+    }
+
+    if (string.IsNullOrWhiteSpace(options.InternalApiToken))
+    {
+        throw new PlaybackException(404, "internal_token_not_configured");
+    }
+
+    return Results.Ok(new { internalApiToken = options.InternalApiToken });
+});
 app.MapGet("/api/playback/capabilities", (EncoderServices services) => Results.Ok(new
 {
-    version = "0.2.0",
+    version = "0.2.1",
     encoderVersion = services.Encoder.EncoderVersion.ToString(),
     hardwareAcceleration = services.Options.EnableHardwareEncoding,
     hardwareMode = services.Options.HardwareAccelerationType.ToString(),
+    hardwareFallback = options.EnableHardwareFallback,
+    tonemapping = options.EnableTonemapping,
+    tonemappingFilters = services.SupportedTonemappingFilters,
+    throttling = options.EnableThrottling,
     supportedModes = new[] { "DirectPlay", "Remux", "AudioTranscode", "VideoTranscode" },
     dynamicVodHls = true,
     signedPlayback = true,
+    lazyStreamSign = true,
     internalTokenAuth = tokenService.HasInternalApiToken
 }));
+app.MapPost("/api/playback/resolve", async (HttpContext context, CreatePlaybackRequest request, PlaybackSessions sessions)
+    => Results.Ok(await sessions.ResolveAsync(LazyCatIdentity.RequireUser(context), request, context.RequestAborted).ConfigureAwait(false)));
+app.MapPost("/api/playback/sign", (HttpContext context, SignPlaybackRequest request, PlaybackTokenService tokens) =>
+{
+    var user = LazyCatIdentity.RequireUser(context);
+    if (request.Items is null || request.Items.Count == 0 || request.Items.Count > Math.Clamp(options.MaxSignBatchSize, 1, 500))
+    {
+        throw new PlaybackException(400, "invalid_sign_request");
+    }
+
+    var now = DateTimeOffset.UtcNow;
+    DateTimeOffset expiresAt = default;
+    var signed = new List<object>(request.Items.Count);
+    foreach (var item in request.Items)
+    {
+        var (token, exp) = tokens.CreateLazyToken(user, item, request.TokenTtlSeconds, now);
+        expiresAt = exp;
+        signed.Add(new
+        {
+            token,
+            autoUrl = $"/play/stream/{token}/media",
+            hlsUrl = $"/play/stream/{token}/index.m3u8",
+            masterUrl = $"/play/stream/{token}/master.m3u8"
+        });
+    }
+
+    return Results.Ok(new
+    {
+        expiresAt = expiresAt.UtcDateTime.ToString("O", CultureInfo.InvariantCulture),
+        items = signed
+    });
+});
 app.MapPost("/api/playback/sessions", async (HttpContext context, CreatePlaybackRequest request, PlaybackSessions sessions)
     => Results.Ok(await sessions.Create(LazyCatIdentity.RequireUser(context), request, context.RequestAborted).ConfigureAwait(false)));
 app.MapPost("/api/playback/sessions/{id}/heartbeat", (HttpContext context, string id, PlaybackSessions sessions) =>
@@ -166,7 +244,7 @@ app.MapMethods("/api/playback/sessions/{id}/hls/{streamGeneration:int}/{file}", 
         throw new PlaybackException(404, "segment_not_found");
     }
 
-    return await ServeHlsFile(session, file, sessions, subtitlePlaylistPrefix: "../../subtitles/", context.RequestAborted).ConfigureAwait(false);
+    return await ServeHlsFile(session, file, sessions, segmentPrefix: string.Empty, mediaPlaylistUri: "index.m3u8", subtitlePlaylistPrefix: "../../subtitles/", context.RequestAborted).ConfigureAwait(false);
 });
 app.MapMethods("/api/playback/sessions/{id}/subtitles/{index:int}.m3u8", ["GET", "HEAD"], (HttpContext context, string id, int index, PlaybackSessions sessions) =>
 {
@@ -175,6 +253,41 @@ app.MapMethods("/api/playback/sessions/{id}/subtitles/{index:int}.m3u8", ["GET",
 });
 app.MapGet("/api/playback/sessions/{id}/subtitles/{index:int}.vtt", async (HttpContext context, string id, int index, PlaybackSessions sessions, SubtitleDelivery subtitles)
     => Results.Text(await subtitles.GetWebVtt(sessions.Get(LazyCatIdentity.RequireUser(context), id), index, context.RequestAborted).ConfigureAwait(false), "text/vtt"));
+
+// Stateless lazy-signed stream endpoints (/play/stream/{lazyToken}/...) for multi-episode playlists and direct URL replacement.
+app.MapMethods("/play/stream/{lazyToken}/media", ["GET", "HEAD"], async (HttpContext context, string lazyToken, PlaybackSessions sessions) =>
+{
+    var session = await sessions.GetOrCreateLazySessionAsync(lazyToken, forceHls: false, context.RequestAborted).ConfigureAwait(false);
+    if (session.State is null)
+    {
+        return StreamOriginal(session);
+    }
+
+    return Results.Redirect($"/play/{session.PlayToken}/index.m3u8", permanent: false);
+});
+app.MapMethods("/play/stream/{lazyToken}/index.m3u8", ["GET", "HEAD"], async (HttpContext context, string lazyToken, PlaybackSessions sessions) =>
+{
+    var session = await sessions.GetOrCreateLazySessionAsync(lazyToken, forceHls: true, context.RequestAborted).ConfigureAwait(false);
+    if (session.State is null || session.HlsPlan is null)
+    {
+        throw new PlaybackException(404, "segment_not_found");
+    }
+
+    return Results.Text(session.HlsPlan.RenderMediaPlaylist($"../../{session.PlayToken}/"), "application/vnd.apple.mpegurl");
+});
+app.MapMethods("/play/stream/{lazyToken}/master.m3u8", ["GET", "HEAD"], async (HttpContext context, string lazyToken, PlaybackSessions sessions) =>
+{
+    var session = await sessions.GetOrCreateLazySessionAsync(lazyToken, forceHls: true, context.RequestAborted).ConfigureAwait(false);
+    if (session.State is null || session.HlsPlan is null)
+    {
+        throw new PlaybackException(404, "segment_not_found");
+    }
+
+    var prefix = $"../../{session.PlayToken}/";
+    return Results.Text(
+        session.HlsPlan.RenderMasterPlaylist(session.Source, session.State, session.Plan.SubtitleStreamIndex, $"{prefix}index.m3u8", $"{prefix}subtitles/"),
+        "application/vnd.apple.mpegurl");
+});
 
 // Signed public playback endpoints (/play/{token}/...) for native players without platform cookies.
 app.MapMethods("/play/{token}/original", ["GET", "HEAD"], (string token, PlaybackSessions sessions)
@@ -187,7 +300,7 @@ app.MapMethods("/play/{token}/{file}", ["GET", "HEAD"], async (HttpContext conte
         throw new PlaybackException(404, "segment_not_found");
     }
 
-    return await ServeHlsFile(session, file, sessions, subtitlePlaylistPrefix: "subtitles/", context.RequestAborted).ConfigureAwait(false);
+    return await ServeHlsFile(session, file, sessions, segmentPrefix: string.Empty, mediaPlaylistUri: "index.m3u8", subtitlePlaylistPrefix: "subtitles/", context.RequestAborted).ConfigureAwait(false);
 });
 app.MapMethods("/play/{token}/subtitles/{index:int}.m3u8", ["GET", "HEAD"], (string token, int index, PlaybackSessions sessions) =>
 {
@@ -209,17 +322,24 @@ IResult StreamOriginal(PlaybackSession session)
     return Results.Stream(session.OpenOriginal(), mime ?? "application/octet-stream", enableRangeProcessing: true);
 }
 
-async Task<IResult> ServeHlsFile(PlaybackSession session, string file, PlaybackSessions sessions, string subtitlePlaylistPrefix, CancellationToken cancellationToken)
+async Task<IResult> ServeHlsFile(
+    PlaybackSession session,
+    string file,
+    PlaybackSessions sessions,
+    string segmentPrefix,
+    string mediaPlaylistUri,
+    string subtitlePlaylistPrefix,
+    CancellationToken cancellationToken)
 {
     var plan = session.HlsPlan!;
     if (string.Equals(file, "index.m3u8", StringComparison.Ordinal))
     {
-        return Results.Text(plan.RenderMediaPlaylist(), "application/vnd.apple.mpegurl");
+        return Results.Text(plan.RenderMediaPlaylist(segmentPrefix), "application/vnd.apple.mpegurl");
     }
 
     if (string.Equals(file, "master.m3u8", StringComparison.Ordinal))
     {
-        return Results.Text(plan.RenderMasterPlaylist(session.Source, session.State!, session.Plan.SubtitleStreamIndex, "index.m3u8", subtitlePlaylistPrefix), "application/vnd.apple.mpegurl");
+        return Results.Text(plan.RenderMasterPlaylist(session.Source, session.State!, session.Plan.SubtitleStreamIndex, mediaPlaylistUri, subtitlePlaylistPrefix), "application/vnd.apple.mpegurl");
     }
 
     var match = segmentFileRegex.Match(file);

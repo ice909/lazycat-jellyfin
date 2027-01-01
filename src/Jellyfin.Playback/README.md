@@ -3,10 +3,12 @@
 本仓库内新建的独立播放服务。以 Jellyfin 上游为基础，不复用设备上的旧 jellyfin-playback 项目。
 当前为开发基线，尚未完成整个 PLAN。开发入口为 https://jellyfin-engine-dev.iceee.heiyu.space 。
 
-0.2.0 面向原生播放器补齐动态 VOD HLS、内网服务鉴权与签名公开播放出口：
+0.2.0 面向原生播放器与 `lzc-movie` 插件直链替换补齐完整转码引擎底座：
 - 动态 VOD HLS：`index.m3u8` 输出完整片长 `#EXT-X-PLAYLIST-TYPE:VOD` + `#EXT-X-ENDLIST`；重封装基于关键帧（Matroska Cues / ffprobe，按指纹缓存）对齐边界，视频转码按帧率校正等长分片；客户端请求任意 `segmentN.ts` 时自动按需起播、命中已缓存分片、24 秒前瞻窗口内平滑等待或自动重定位 FFmpeg（`-copyts -avoid_negative_ts disabled -start_number N`），同时刷新空闲计时自动回收会话，原生播放器无需调用 `/seek` 与 `/heartbeat`。
-- 内网调用鉴权：配置 `Playback:InternalApiToken` 后，允许受信任内网调用方携带 `Authorization: Bearer <token>`（或 `X-Playback-Token`）+ `X-Playback-User` 调用 `/api/playback/*`（恒定时间校验，跳过浏览器同源 CSRF 校验）；`POST /api/playback/sessions` 支持省略 `deviceProfile` 使用内置原生 HLS 配置，并支持 `maxWidth` / `maxHeight` / `maxBitrate` / `tokenTtlSeconds`。
+- 内网调用鉴权：配置 `Playback:InternalApiToken` 后，允许受信任内网调用方携带 `Authorization: Bearer <token>`（或 `X-Playback-Token`）+ `X-Playback-User` 调用 `/api/playback/*`（恒定时间校验，跳过浏览器同源 CSRF 校验）；`POST /api/playback/sessions` 与 `/api/playback/resolve` 支持省略 `deviceProfile` 使用内置原生 HLS 配置，并支持 `maxWidth` / `maxHeight` / `maxBitrate` / `tokenTtlSeconds`。
 - 签名公开播放出口：每个会话签发限会话、限用户、限源指纹前缀、限时效的 HMAC-SHA256 `playToken`，通过 `/play/{token}/master.m3u8`、`index.m3u8`、`segmentN.ts`、`original`、`subtitles/{index}.m3u8` 与 `.vtt` 输出（仅开放 `GET`/`HEAD`，`lzc-manifest.yml` 的 `public_path` 仅放开 `/play/`），会话停止或空闲回收后令牌立即失效。
+- 批量懒签名流入口：`POST /api/playback/sign` 可一次为多集播放列表签发无状态 `lazyToken`（不探测、不占会话名额）；播放器实际请求 `/play/stream/{lazyToken}/media`（直放返回 206 Range，转码 302 跳 VOD HLS）或 `/play/stream/{lazyToken}/master.m3u8`、`index.m3u8`（零重定向直出相对路径清单）时才按需创建会话，并自动释放同用户上一集的懒会话。
+- 转码节流、硬件回退与 HDR 色调映射：领先播放 90s 通过 Linux `SIGSTOP` 暂停 FFmpeg、消耗至 45s 内 `SIGCONT` 恢复；QSV/VAAPI 硬件转码启动失败自动单次回退软件 `libx264`；启用上游 `EnableTonemapping` / `EnableVppTonemapping`（`bt2390`）支持 HDR → SDR 转码。
 
 0.1.9 修复文本字幕默认未显式 showing、加载失败静默的问题；先获取 WebVTT，再创建并开启 track，加载、空内容和错误可见。跳转字幕提取从起播前 30 秒开始并保留时间戳。HLS 明确 startPosition=0，网络/解码分级恢复，连续跳转合并，换流保留暂停/倍速；分片有限等待代替立即 404。官方差异审计见 OFFICIAL-PARITY.md，动态 VOD 分片与节流未宣称完成。24 项后端测试、8 项前端测试及实际 cue showing 浏览器检查通过。
 

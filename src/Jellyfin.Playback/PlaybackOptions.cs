@@ -21,7 +21,17 @@ public sealed class PlaybackOptions
 
     public string HardwareAcceleration { get; set; } = "none";
 
+    public bool EnableHardwareFallback { get; set; } = true;
+
+    public bool EnableTonemapping { get; set; } = true;
+
     public string RenderDevice { get; set; } = "/dev/dri/renderD128";
+
+    public bool EnableThrottling { get; set; } = true;
+
+    public int ThrottleLeadSeconds { get; set; } = 90;
+
+    public int ThrottleResumeSeconds { get; set; } = 45;
 
     public int IdleSeconds { get; set; } = 120;
 
@@ -37,7 +47,11 @@ public sealed class PlaybackOptions
 
     public int PlayTokenTtlSeconds { get; set; } = 21600;
 
+    public int MaxSignBatchSize { get; set; } = 200;
+
     public string? InternalApiToken { get; set; }
+
+    public bool AutoGenerateInternalApiToken { get; set; }
 
     public string? SigningKey { get; set; }
 

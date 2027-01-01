@@ -17,6 +17,10 @@ services:
       Playback__DataPath: /lzcapp/var/playback
       Playback__CachePath: /lzcapp/cache/playback
       Playback__HardwareAcceleration: qsv
+      Playback__EnableHardwareFallback: "true"
+      Playback__EnableTonemapping: "true"
+      Playback__EnableThrottling: "true"
+      Playback__AutoGenerateInternalApiToken: "true"
       ffmpeg: /usr/lib/jellyfin-ffmpeg/ffmpeg
     healthcheck:
       test: [CMD, curl, --fail, --silent, http://127.0.0.1:8097/health]

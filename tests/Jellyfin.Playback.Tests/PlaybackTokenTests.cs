@@ -35,6 +35,43 @@ public class PlaybackTokenTests
     }
 
     [Fact]
+    public void LazyStreamTokenRoundTripsAndIsIsolatedFromSessionTokens()
+    {
+        var service = new PlaybackTokenService(new PlaybackOptions { SigningKey = "unit-test-signing-key" });
+        var now = new DateTimeOffset(2027, 1, 1, 12, 0, 0, TimeSpan.Zero);
+        var item = new SignStreamItem(
+            new FileSelection("/Movies/ep1.mkv", RealPath: "/lzcapp/run/mnt/home/alice/Movies/ep1.mkv"),
+            MaxBitrate: 6_000_000,
+            MaxHeight: 1080,
+            AudioStreamIndex: 1,
+            SubtitleStreamIndex: 2,
+            DisableDirectPlay: true);
+
+        var (lazyToken, expiresAt) = service.CreateLazyToken("alice", item, ttlSeconds: 600, now: now);
+        Assert.Equal(now.AddSeconds(600), expiresAt);
+
+        var parsed = service.ValidateLazyToken(lazyToken, now.AddSeconds(120));
+        Assert.Equal("alice", parsed.User);
+        Assert.Equal("/Movies/ep1.mkv", parsed.Filename);
+        Assert.Equal(6_000_000, parsed.MaxBitrate);
+        Assert.Equal(1080, parsed.MaxHeight);
+        Assert.Equal(1, parsed.AudioStreamIndex);
+        Assert.Equal(2, parsed.SubtitleStreamIndex);
+        Assert.True(parsed.DisableDirectPlay);
+
+        // Lazy tokens must never pass session token validation and vice versa.
+        Assert.Equal(403, Assert.Throws<PlaybackException>(() => service.ValidateToken(lazyToken, now.AddSeconds(10))).Status);
+        var (sessionToken, _) = service.CreateToken("sess1", "alice", "0123456789abcdef", ttlSeconds: 600, now: now);
+        Assert.Equal(403, Assert.Throws<PlaybackException>(() => service.ValidateLazyToken(sessionToken, now.AddSeconds(10))).Status);
+
+        // Expired lazy token rejected with 403.
+        Assert.Equal("play_token_expired", Assert.Throws<PlaybackException>(() => service.ValidateLazyToken(lazyToken, now.AddSeconds(601))).Code);
+
+        // Unmounted network URL rejected at sign time.
+        Assert.Equal(422, Assert.Throws<PlaybackException>(() => service.CreateLazyToken("alice", new SignStreamItem(new FileSelection("http://127.0.0.1/test.mp4")))).Status);
+    }
+
+    [Fact]
     public void InternalTokenRequiresExactConfiguredSecret()
     {
         var disabled = new PlaybackTokenService(new PlaybackOptions());

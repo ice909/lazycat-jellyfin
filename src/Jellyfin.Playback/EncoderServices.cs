@@ -4,13 +4,11 @@ using Emby.Server.Implementations.IO;
 using Emby.Server.Implementations.Library;
 using Emby.Server.Implementations.Localization;
 using Emby.Server.Implementations.Serialization;
-using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.MediaEncoding;
 using MediaBrowser.MediaEncoding.BdInfo;
 using MediaBrowser.MediaEncoding.Configuration;
 using MediaBrowser.MediaEncoding.Encoder;
 using MediaBrowser.Model.Configuration;
-using MediaBrowser.Model.Dto;
 using MediaBrowser.Model.Entities;
 
 namespace Jellyfin.Playback;
@@ -29,21 +27,10 @@ public sealed class EncoderServices : IDisposable
         var config = new ServerConfigurationManager(paths, logs, new MyXmlSerializer());
         config.AddParts([new EncodingConfigurationFactory()]);
         Options = (EncodingOptions)config.GetConfiguration("encoding");
-        Options.HardwareAccelerationType = options.HardwareAcceleration switch
-        {
-            "qsv" => HardwareAccelerationType.qsv,
-            "vaapi" => HardwareAccelerationType.vaapi,
-            "none" => HardwareAccelerationType.none,
-            _ => throw new InvalidOperationException("Unsupported hardware acceleration mode")
-        };
-        Options.EnableHardwareEncoding = Options.HardwareAccelerationType != HardwareAccelerationType.none;
-        Options.VaapiDevice = options.RenderDevice;
-        Options.QsvDevice = options.RenderDevice;
-        Options.HardwareDecodingCodecs = ["h264", "hevc", "mpeg2video", "vc1", "vp8", "vp9", "av1"];
-        Options.EnableDecodingColorDepth10Hevc = true;
-        Options.EnableDecodingColorDepth10Vp9 = true;
-        Options.EncodingThreadCount = 2;
-        Options.TranscodingTempPath = options.CachePath;
+        ConfigureCommon(Options, options, options.HardwareAcceleration);
+        SoftwareOptions = new EncodingOptions();
+        ConfigureCommon(SoftwareOptions, options, "none");
+
         var files = new ManagedFileSystem(logs.CreateLogger<ManagedFileSystem>(), paths, []);
         var localization = new LocalizationManager(config, logs.CreateLogger<LocalizationManager>());
         localization.LoadAll().GetAwaiter().GetResult();
@@ -62,5 +49,42 @@ public sealed class EncoderServices : IDisposable
 
     public EncodingOptions Options { get; }
 
+    public EncodingOptions SoftwareOptions { get; }
+
+    public EncodingOptions GetEncodingOptions(bool forceSoftware)
+        => forceSoftware ? SoftwareOptions : Options;
+
+    public string[] SupportedTonemappingFilters =>
+        new[] { "vpp_qsv", "tonemap_vaapi", "tonemap_opencl", "tonemapx", "libplacebo" }
+            .Where(_encoder.SupportsFilter)
+            .ToArray();
+
     public void Dispose() => _encoder.Dispose();
+
+    private static void ConfigureCommon(EncodingOptions target, PlaybackOptions options, string hardwareAcceleration)
+    {
+        target.HardwareAccelerationType = hardwareAcceleration switch
+        {
+            "qsv" => HardwareAccelerationType.qsv,
+            "vaapi" => HardwareAccelerationType.vaapi,
+            "none" => HardwareAccelerationType.none,
+            _ => throw new InvalidOperationException("Unsupported hardware acceleration mode")
+        };
+        target.EnableHardwareEncoding = target.HardwareAccelerationType != HardwareAccelerationType.none;
+        target.VaapiDevice = options.RenderDevice;
+        target.QsvDevice = options.RenderDevice;
+        target.HardwareDecodingCodecs = ["h264", "hevc", "mpeg2video", "vc1", "vp8", "vp9", "av1"];
+        target.EnableDecodingColorDepth10Hevc = true;
+        target.EnableDecodingColorDepth10Vp9 = true;
+        target.EnableTonemapping = options.EnableTonemapping;
+        target.EnableVppTonemapping = options.EnableTonemapping && target.HardwareAccelerationType == HardwareAccelerationType.qsv;
+        target.TonemappingAlgorithm = TonemappingAlgorithm.bt2390;
+        target.TonemappingMode = TonemappingMode.auto;
+        target.TonemappingRange = TonemappingRange.auto;
+        target.TonemappingDesat = 0;
+        target.TonemappingPeak = 100;
+        target.TonemappingParam = 0;
+        target.EncodingThreadCount = 2;
+        target.TranscodingTempPath = options.CachePath;
+    }
 }

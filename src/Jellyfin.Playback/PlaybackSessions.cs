@@ -1,5 +1,8 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
 using Jellyfin.Data.Enums;
 using Jellyfin.Extensions;
 using Jellyfin.MediaEncoding.Keyframes;
@@ -23,12 +26,127 @@ public sealed class PlaybackSessions(
     ILogger<PlaybackSessions> logger) : BackgroundService
 {
     private readonly Dictionary<string, PlaybackSession> _sessions = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, SemaphoreSlim> _userLazyLocks = new(StringComparer.Ordinal);
     private readonly Lock _gate = new();
     private readonly SemaphoreSlim _probes = new(2);
     private readonly Dictionary<string, int> _pendingByUser = new(StringComparer.Ordinal);
     private int _pending;
 
+    public async Task<object> ResolveAsync(string user, CreatePlaybackRequest request, CancellationToken cancellationToken)
+    {
+        if (request.File is null)
+        {
+            throw new PlaybackException(400, "invalid_playback_request");
+        }
+
+        using var media = resolver.Open(user, request.File);
+        var source = await ProbeMediaAsync(media, cancellationToken).ConfigureAwait(false);
+        var plan = planner.Plan(source, request);
+        var state = plan.PlayMethod == PlayMethod.DirectPlay ? null : planner.BuildEncodingState(source, plan, request);
+        var mode = PlaybackPlanner.Describe(plan, state);
+        return new
+        {
+            name = source.Name,
+            durationSeconds = (source.RunTimeTicks ?? 0) / (double)TimeSpan.TicksPerSecond,
+            mode,
+            canDirectPlay = plan.PlayMethod == PlayMethod.DirectPlay,
+            reasons = (state?.TranscodeReasons ?? plan.TranscodeReasons).ToString(),
+            tracks = source.MediaStreams.Select(s => new { s.Index, s.Type, s.Codec, s.Language, s.DisplayTitle, s.Channels, s.IsDefault, s.IsTextSubtitleStream }),
+            subtitleIndex = plan.SubtitleStreamIndex,
+            audioIndex = plan.AudioStreamIndex
+        };
+    }
+
     public async Task<object> Create(string user, CreatePlaybackRequest request, CancellationToken cancellationToken)
+    {
+        var session = await CreateSessionCoreAsync(user, request, lazyKey: null, cancellationToken).ConfigureAwait(false);
+        return session.Response();
+    }
+
+    public async Task<PlaybackSession> GetOrCreateLazySessionAsync(string lazyToken, bool forceHls, CancellationToken cancellationToken)
+    {
+        var payload = tokens.ValidateLazyToken(lazyToken);
+        var lazyKey = (forceHls ? "hls:" : "auto:") + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(lazyToken)));
+
+        var existing = TryFindLazySession(payload.User, lazyKey);
+        if (existing is not null)
+        {
+            return existing;
+        }
+
+        var userLock = _userLazyLocks.GetOrAdd(payload.User, _ => new SemaphoreSlim(1));
+        await userLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            existing = TryFindLazySession(payload.User, lazyKey);
+            if (existing is not null)
+            {
+                return existing;
+            }
+
+            // Release any prior lazy-materialized session for this user so episode switches never exhaust transcode limits.
+            string[] priorLazyIds;
+            lock (_gate)
+            {
+                priorLazyIds = _sessions.Values
+                    .Where(s => s.User == payload.User && s.LazyKey is not null)
+                    .Select(s => s.Id)
+                    .ToArray();
+            }
+
+            foreach (var oldId in priorLazyIds)
+            {
+                Stop(payload.User, oldId);
+            }
+
+            var remainingTtl = (int)Math.Clamp(payload.ExpiresAtUnixSeconds - DateTimeOffset.UtcNow.ToUnixTimeSeconds(), 60, 86400);
+            var request = new CreatePlaybackRequest(
+                File: new FileSelection(payload.Filename, payload.RealPath, payload.Owner),
+                DeviceProfile: null,
+                AudioStreamIndex: payload.AudioStreamIndex,
+                SubtitleStreamIndex: payload.SubtitleStreamIndex,
+                MaxBitrate: payload.MaxBitrate,
+                DisableDirectPlay: forceHls || payload.DisableDirectPlay,
+                DisableVideoCopy: payload.DisableVideoCopy,
+                StartSeconds: 0,
+                ReplacesSessionId: null,
+                MaxWidth: payload.MaxWidth,
+                MaxHeight: payload.MaxHeight,
+                TokenTtlSeconds: remainingTtl);
+
+            return await CreateSessionCoreAsync(payload.User, request, lazyKey, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            userLock.Release();
+        }
+    }
+
+    private PlaybackSession? TryFindLazySession(string user, string lazyKey)
+    {
+        string? existingId;
+        lock (_gate)
+        {
+            existingId = _sessions.Values.FirstOrDefault(s => s.User == user && !s.IsDisposed && string.Equals(s.LazyKey, lazyKey, StringComparison.Ordinal))?.Id;
+        }
+
+        if (existingId is null)
+        {
+            return null;
+        }
+
+        try
+        {
+            return Get(user, existingId);
+        }
+        catch (PlaybackException ex) when (ex.Status is 404 or 409)
+        {
+            Stop(user, existingId);
+            return null;
+        }
+    }
+
+    private async Task<PlaybackSession> CreateSessionCoreAsync(string user, CreatePlaybackRequest request, string? lazyKey, CancellationToken cancellationToken)
     {
         if (request.File is null)
         {
@@ -58,51 +176,7 @@ public sealed class PlaybackSessions(
         try
         {
             media = resolver.Open(user, request.File);
-            await _probes.WaitAsync(cancellationToken).ConfigureAwait(false);
-            MediaSourceInfo source;
-            try
-            {
-                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                timeout.CancelAfter(TimeSpan.FromSeconds(options.ProbeTimeoutSeconds));
-                var cached = probes.Get(media.Fingerprint);
-                source = cached ?? await services.Encoder.GetMediaInfo(
-                    new MediaInfoRequest
-                    {
-                        MediaSource = new MediaSourceInfo { Path = media.InputPath, Protocol = MediaProtocol.File, VideoType = VideoType.VideoFile },
-                        MediaType = DlnaProfileType.Video,
-                        ExtractChapters = false
-                    },
-                    timeout.Token).ConfigureAwait(false);
-                if (cached is null)
-                {
-                    source.Path = string.Empty;
-                    source.Id = string.Empty;
-                    probes.Set(media.Fingerprint, source);
-                }
-            }
-            finally
-            {
-                _probes.Release();
-            }
-
-            source.Id = Guid.NewGuid().ToString("N");
-            source.Path = media.InputPath;
-            source.Name = Path.GetFileName(media.OriginalPath);
-            source.Size = media.Length;
-            source.DefaultAudioStreamIndex = source.MediaStreams.FirstOrDefault(s => s.Type == MediaStreamType.Audio && s.IsDefault)?.Index
-                ?? source.MediaStreams.FirstOrDefault(s => s.Type == MediaStreamType.Audio)?.Index;
-            source.DefaultSubtitleStreamIndex = null;
-            source.DefaultAudioIndexSource = AudioIndexSource.None;
-            // MediaSourceManager normally adds these delivery capabilities after probing.
-            foreach (var stream in source.MediaStreams)
-            {
-                stream.SupportsExternalStream = stream.IsExternal || stream.IsTextSubtitleStream || stream.IsPgsSubtitleStream || stream.IsVobSubSubtitleStream;
-            }
-
-            if (source.MediaStreams.All(s => s.Type is not MediaStreamType.Audio and not MediaStreamType.Video))
-            {
-                throw new PlaybackException(422, "no_audio_or_video");
-            }
+            var source = await ProbeMediaAsync(media, cancellationToken).ConfigureAwait(false);
 
             if (source.RunTimeTicks is > 0 && request.StartSeconds * TimeSpan.TicksPerSecond >= source.RunTimeTicks)
             {
@@ -116,7 +190,11 @@ public sealed class PlaybackSessions(
                 throw new PlaybackException(422, "output_protocol_not_supported");
             }
 
-            if (state?.VideoStream is not null && !EncodingHelper.IsCopyCodec(state.OutputVideoCodec) && state.VideoStream.VideoRangeType != VideoRangeType.SDR && state.VideoStream.VideoRangeType != VideoRangeType.Unknown)
+            if (state?.VideoStream is not null
+                && !EncodingHelper.IsCopyCodec(state.OutputVideoCodec)
+                && !options.EnableTonemapping
+                && state.VideoStream.VideoRangeType != VideoRangeType.SDR
+                && state.VideoStream.VideoRangeType != VideoRangeType.Unknown)
             {
                 throw new PlaybackException(422, "hdr_transcode_not_validated");
             }
@@ -153,7 +231,7 @@ public sealed class PlaybackSessions(
 
             var sessionId = Guid.NewGuid().ToString("N");
             var (playToken, playTokenExpiresAt) = tokens.CreateToken(sessionId, user, media.Fingerprint, request.TokenTtlSeconds);
-            session = new PlaybackSession(sessionId, user, request, media, source, plan, state, hlsPlan, playToken, playTokenExpiresAt, options.CachePath);
+            session = new PlaybackSession(sessionId, user, request, media, source, plan, state, hlsPlan, playToken, playTokenExpiresAt, options.CachePath, lazyKey);
             media = null; // session now owns the pinned file.
             lock (_gate)
             {
@@ -172,7 +250,7 @@ public sealed class PlaybackSessions(
             }
 
             cancellationToken.ThrowIfCancellationRequested();
-            return session.Response();
+            return session;
         }
         catch
         {
@@ -201,6 +279,57 @@ public sealed class PlaybackSessions(
                 }
             }
         }
+    }
+
+    private async Task<MediaSourceInfo> ProbeMediaAsync(OpenedMedia media, CancellationToken cancellationToken)
+    {
+        await _probes.WaitAsync(cancellationToken).ConfigureAwait(false);
+        MediaSourceInfo source;
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(TimeSpan.FromSeconds(options.ProbeTimeoutSeconds));
+            var cached = probes.Get(media.Fingerprint);
+            source = cached ?? await services.Encoder.GetMediaInfo(
+                new MediaInfoRequest
+                {
+                    MediaSource = new MediaSourceInfo { Path = media.InputPath, Protocol = MediaProtocol.File, VideoType = VideoType.VideoFile },
+                    MediaType = DlnaProfileType.Video,
+                    ExtractChapters = false
+                },
+                timeout.Token).ConfigureAwait(false);
+            if (cached is null)
+            {
+                source.Path = string.Empty;
+                source.Id = string.Empty;
+                probes.Set(media.Fingerprint, source);
+            }
+        }
+        finally
+        {
+            _probes.Release();
+        }
+
+        source.Id = Guid.NewGuid().ToString("N");
+        source.Path = media.InputPath;
+        source.Name = Path.GetFileName(media.OriginalPath);
+        source.Size = media.Length;
+        source.DefaultAudioStreamIndex = source.MediaStreams.FirstOrDefault(s => s.Type == MediaStreamType.Audio && s.IsDefault)?.Index
+            ?? source.MediaStreams.FirstOrDefault(s => s.Type == MediaStreamType.Audio)?.Index;
+        source.DefaultSubtitleStreamIndex = null;
+        source.DefaultAudioIndexSource = AudioIndexSource.None;
+        // MediaSourceManager normally adds these delivery capabilities after probing.
+        foreach (var stream in source.MediaStreams)
+        {
+            stream.SupportsExternalStream = stream.IsExternal || stream.IsTextSubtitleStream || stream.IsPgsSubtitleStream || stream.IsVobSubSubtitleStream;
+        }
+
+        if (source.MediaStreams.All(s => s.Type is not MediaStreamType.Audio and not MediaStreamType.Video))
+        {
+            throw new PlaybackException(422, "no_audio_or_video");
+        }
+
+        return source;
     }
 
     public PlaybackSession Get(string user, string id)
@@ -275,6 +404,7 @@ public sealed class PlaybackSessions(
             if (session.State is not null && session.HlsPlan is not null)
             {
                 var startSegment = session.HlsPlan.FindSegmentIndex(seconds);
+                session.NoteSegmentRequested(startSegment);
                 StartTranscodeAtSegmentLocked(session, startSegment);
             }
         }
@@ -304,6 +434,9 @@ public sealed class PlaybackSessions(
         }
 
         session.Touch();
+        session.NoteSegmentRequested(segmentIndex);
+        EvaluateThrottling(session);
+
         var directory = session.Directory;
         var segmentPath = Path.Combine(directory, $"segment{segmentIndex.ToString(CultureInfo.InvariantCulture)}.ts");
         if (File.Exists(segmentPath))
@@ -311,6 +444,7 @@ public sealed class PlaybackSessions(
             return segmentPath;
         }
 
+        var effectiveStartSegment = ComputeEffectiveStartSegment(plan, segmentIndex);
         int expectedRunId;
         await session.TranscodeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -338,18 +472,11 @@ public sealed class PlaybackSessions(
 
             if (needsRestart)
             {
-                // Avoid EncodingHelper's [0, Runtime - 5s] clamp drifting from -start_number near EOF.
-                var effectiveStartSegment = segmentIndex;
-                var totalSeconds = plan.TotalDurationSeconds;
-                if (totalSeconds > 5.0 && plan.Segments[segmentIndex].StartTicks > TimeSpan.FromSeconds(totalSeconds - 5.0).Ticks)
-                {
-                    effectiveStartSegment = Math.Min(segmentIndex, plan.FindSegmentIndex(Math.Max(0, totalSeconds - 5.0)));
-                }
-
                 expectedRunId = StartTranscodeAtSegmentLocked(session, effectiveStartSegment);
             }
             else
             {
+                session.ResumeTranscode();
                 expectedRunId = transcodeState.RunId;
             }
         }
@@ -367,6 +494,7 @@ public sealed class PlaybackSessions(
                 session.Touch();
                 if (File.Exists(segmentPath))
                 {
+                    EvaluateThrottling(session);
                     return segmentPath;
                 }
 
@@ -390,6 +518,44 @@ public sealed class PlaybackSessions(
 
                     if (current.ExitCode is not null and not 0)
                     {
+                        // Bounded single runtime fallback from hardware acceleration (e.g. QSV/VAAPI) to software libx264.
+                        if (options.EnableHardwareFallback
+                            && !session.ForceSoftwareEncoding
+                            && services.Options.EnableHardwareEncoding
+                            && session.State?.VideoStream is not null
+                            && !EncodingHelper.IsCopyCodec(session.State.OutputVideoCodec))
+                        {
+                            await session.TranscodeLock.WaitAsync(timeout.Token).ConfigureAwait(false);
+                            try
+                            {
+                                if (File.Exists(segmentPath))
+                                {
+                                    return segmentPath;
+                                }
+
+                                if (!session.ForceSoftwareEncoding)
+                                {
+                                    logger.LogWarning(
+                                        "Hardware transcode ({HardwareMode}) exited with {ExitCode} for session {SessionId}; falling back to software encoding",
+                                        services.Options.HardwareAccelerationType,
+                                        current.ExitCode,
+                                        session.Id);
+                                    session.ForceSoftwareEncoding = true;
+                                    expectedRunId = StartTranscodeAtSegmentLocked(session, effectiveStartSegment);
+                                }
+                                else
+                                {
+                                    expectedRunId = session.GetTranscodeState().RunId;
+                                }
+                            }
+                            finally
+                            {
+                                session.TranscodeLock.Release();
+                            }
+
+                            continue;
+                        }
+
                         logger.LogWarning("Transcode failed for session {SessionId}, exit {ExitCode}", session.Id, current.ExitCode);
                         throw new PlaybackException(422, "transcode_failed");
                     }
@@ -416,6 +582,71 @@ public sealed class PlaybackSessions(
         }
     }
 
+    private static int ComputeEffectiveStartSegment(DynamicHlsPlan plan, int segmentIndex)
+    {
+        // Avoid EncodingHelper's [0, Runtime - 5s] clamp drifting from -start_number near EOF.
+        var totalSeconds = plan.TotalDurationSeconds;
+        if (totalSeconds > 5.0 && plan.Segments[segmentIndex].StartTicks > TimeSpan.FromSeconds(totalSeconds - 5.0).Ticks)
+        {
+            return Math.Min(segmentIndex, plan.FindSegmentIndex(Math.Max(0, totalSeconds - 5.0)));
+        }
+
+        return segmentIndex;
+    }
+
+    private void EvaluateThrottling(PlaybackSession session)
+    {
+        if (!options.EnableThrottling || session.HlsPlan is null || session.IsDisposed)
+        {
+            return;
+        }
+
+        var state = session.GetTranscodeState();
+        if (!state.Running || state.StartSegment is null)
+        {
+            return;
+        }
+
+        var frontier = session.FindContiguousCompletedFrontier();
+        if (frontier is null)
+        {
+            return;
+        }
+
+        var segmentSeconds = Math.Max(1, session.HlsPlan.SegmentLengthSeconds);
+        var lastRequested = Math.Max(session.LastRequestedSegment, state.StartSegment.Value);
+        var leadSeconds = (frontier.Value - lastRequested) * segmentSeconds;
+        var throttleLead = Math.Max(segmentSeconds * 3, options.ThrottleLeadSeconds);
+        var throttleResume = Math.Clamp(options.ThrottleResumeSeconds, segmentSeconds, throttleLead - segmentSeconds);
+
+        if (!session.IsThrottled
+            && frontier.Value > state.StartSegment.Value + 1
+            && leadSeconds >= throttleLead)
+        {
+            if (session.PauseTranscode())
+            {
+                logger.LogInformation(
+                    "Throttled transcode for session {SessionId} at segment {Frontier} ({LeadSeconds}s ahead of segment {Requested})",
+                    session.Id,
+                    frontier.Value,
+                    leadSeconds,
+                    lastRequested);
+            }
+        }
+        else if (session.IsThrottled && leadSeconds <= throttleResume)
+        {
+            if (session.ResumeTranscode())
+            {
+                logger.LogInformation(
+                    "Resumed throttled transcode for session {SessionId} at segment {Frontier} ({LeadSeconds}s ahead of segment {Requested})",
+                    session.Id,
+                    frontier.Value,
+                    leadSeconds,
+                    lastRequested);
+            }
+        }
+    }
+
     private int StartTranscodeAtSegmentLocked(PlaybackSession session, int startSegmentIndex)
     {
         CheckSpace(session);
@@ -425,7 +656,7 @@ public sealed class PlaybackSessions(
         state.BaseRequest.StartTimeTicks = plan.Segments[startSegmentIndex].StartTicks;
 
         var helper = services.Helper;
-        var encoding = services.Options;
+        var encoding = services.GetEncodingOptions(session.ForceSoftwareEncoding);
         var codec = helper.GetVideoEncoder(state, encoding);
         session.VideoEncoder = state.VideoStream is null ? null : codec;
         logger.LogInformation(
@@ -524,13 +755,20 @@ public sealed class PlaybackSessions(
     public override void Dispose()
     {
         _probes.Dispose();
+        foreach (var sem in _userLazyLocks.Values)
+        {
+            sem.Dispose();
+        }
+
         base.Dispose();
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        var intervalSeconds = Math.Clamp(options.ReapIntervalSeconds, 1, 60);
-        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(intervalSeconds));
+        var reapIntervalSeconds = Math.Clamp(options.ReapIntervalSeconds, 1, 60);
+        var tickIntervalSeconds = Math.Min(2, reapIntervalSeconds);
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(tickIntervalSeconds));
+        var lastReapUtc = DateTime.UtcNow;
         try
         {
             while (await timer.WaitForNextTickAsync(stoppingToken).ConfigureAwait(false))
@@ -541,10 +779,22 @@ public sealed class PlaybackSessions(
                     snapshot = _sessions.Values.ToArray();
                 }
 
+                var shouldReap = DateTime.UtcNow - lastReapUtc >= TimeSpan.FromSeconds(reapIntervalSeconds);
+                if (shouldReap)
+                {
+                    lastReapUtc = DateTime.UtcNow;
+                }
+
                 foreach (var session in snapshot)
                 {
                     try
                     {
+                        EvaluateThrottling(session);
+                        if (!shouldReap)
+                        {
+                            continue;
+                        }
+
                         CheckSpace(session);
                         if (DateTime.UtcNow - session.LastSeen > TimeSpan.FromSeconds(options.IdleSeconds))
                         {

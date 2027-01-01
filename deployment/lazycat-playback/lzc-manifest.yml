@@ -1,9 +1,14 @@
 application:
   gpu_accel: true
   subdomain: jellyfin-engine-dev
-  # Only /play/{signedToken}/... is exposed without platform cookies; every request validates an HMAC session token.
+  # /play/ uses HMAC-signed playback tokens; /api/playback/sign, resolve, and capabilities
+  # allow plugin-to-service calls through the LazyCat HTTPS entry without gateway cookies
+  # while strictly enforcing InternalApiToken in the application.
   public_path:
     - /play/
+    - /api/playback/sign
+    - /api/playback/resolve
+    - /api/playback/capabilities
   routes:
     - /=http://playback.cloud.lazycat.app.jellyfin-engine.dev.lzcapp:8097
 ext_config:

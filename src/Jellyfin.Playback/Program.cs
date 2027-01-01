@@ -61,12 +61,20 @@ app.Use(async (context, next) =>
                     internalUser = context.Request.Headers["X-HC-User-ID"].ToString();
                 }
 
+                var isCapabilitiesCheck = HttpMethods.IsGet(context.Request.Method)
+                    && context.Request.Path.Equals("/api/playback/capabilities", StringComparison.OrdinalIgnoreCase);
                 if (!LazyCatIdentity.IsValidUser(internalUser))
                 {
-                    throw new PlaybackException(401, "login_required");
+                    if (!isCapabilitiesCheck)
+                    {
+                        throw new PlaybackException(401, "login_required");
+                    }
+                }
+                else
+                {
+                    context.Items["PlaybackUser"] = internalUser;
                 }
 
-                context.Items["PlaybackUser"] = internalUser;
                 context.Items["PlaybackAuthMode"] = "internal";
             }
             else
@@ -173,10 +181,14 @@ app.MapGet("/api/playback/capabilities", (EncoderServices services) => Results.O
     lazyStreamSign = true,
     internalTokenAuth = tokenService.HasInternalApiToken
 }));
-app.MapPost("/api/playback/resolve", async (HttpContext context, CreatePlaybackRequest request, PlaybackSessions sessions)
-    => Results.Ok(await sessions.ResolveAsync(LazyCatIdentity.RequireUser(context), request, context.RequestAborted).ConfigureAwait(false)));
+app.MapPost("/api/playback/resolve", async (HttpContext context, CreatePlaybackRequest request, PlaybackSessions sessions) =>
+{
+    RequireInternalAuthIfConfigured(context);
+    return Results.Ok(await sessions.ResolveAsync(LazyCatIdentity.RequireUser(context), request, context.RequestAborted).ConfigureAwait(false));
+});
 app.MapPost("/api/playback/sign", (HttpContext context, SignPlaybackRequest request, PlaybackTokenService tokens) =>
 {
+    RequireInternalAuthIfConfigured(context);
     var user = LazyCatIdentity.RequireUser(context);
     if (request.Items is null || request.Items.Count == 0 || request.Items.Count > Math.Clamp(options.MaxSignBatchSize, 1, 500))
     {
@@ -314,6 +326,14 @@ app.MapMethods("/play/{token}/subtitles/{index:int}.vtt", ["GET", "HEAD"], async
 });
 
 app.Run();
+
+void RequireInternalAuthIfConfigured(HttpContext context)
+{
+    if (tokenService.HasInternalApiToken && !string.Equals(context.Items["PlaybackAuthMode"] as string, "internal", StringComparison.Ordinal))
+    {
+        throw new PlaybackException(401, "internal_token_required");
+    }
+}
 
 IResult StreamOriginal(PlaybackSession session)
 {

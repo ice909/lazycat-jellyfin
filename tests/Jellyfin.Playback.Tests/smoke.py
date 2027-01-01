@@ -183,6 +183,13 @@ try:
     if args.internal_token:
         # Wrong internal token -> 401
         expect_status('/api/playback/me', 401, user=None, headers={'Authorization': 'Bearer wrong', 'X-Playback-User': 'alice'})
+        # Forged X-HC-User-ID without InternalApiToken must NOT work on public_path /sign or /resolve.
+        expect_status('/api/playback/sign', 401, method='POST', body={'items': [{'file': {'filename': 'sample.mp4'}}]}, user='alice')
+        expect_status('/api/playback/resolve', 401, method='POST', body={'file': {'filename': 'sample.mp4'}}, user='alice')
+        # Capabilities check works with Bearer token even without X-Playback-User.
+        with request('/api/playback/capabilities', user=None, headers={'Authorization': f'Bearer {args.internal_token}'}) as response:
+            caps = json.load(response)
+        assert caps['lazyStreamSign'] is True and caps['internalTokenAuth'] is True, caps
         # Valid internal token + X-Playback-User, even with cross-origin header and NO DeviceProfile!
         internal_headers = {
             'Authorization': f'Bearer {args.internal_token}',
